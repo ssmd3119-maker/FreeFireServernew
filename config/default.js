@@ -97,14 +97,20 @@ module.exports = {
     enforceBans: _bool(process.env.AUTH_ENFORCE_BANS, true),
   },
   // Per-module public domains: routed by the edge proxy and handed to the client
-  // (server_url / GetLoginData / match handoff). Empty => derive from request host.
+  // (server_url / GetLoginData / match handoff). Driven by BASE_DOMAIN or explicit overrides.
   domains: {
-    live: process.env.LIVE_DOMAIN || '',
-    login: process.env.LOGIN_DOMAIN || '',
-    main: process.env.MAIN_DOMAIN || '',
-    tcp: process.env.TCP_PUBLIC_HOST || '',
-    chat: process.env.CHAT_PUBLIC_HOST || '',
-    match: process.env.MATCH_PUBLIC_HOST || ''
+    base: process.env.BASE_DOMAIN || '',
+    live: process.env.LIVE_DOMAIN || (process.env.BASE_DOMAIN ? `live.${process.env.BASE_DOMAIN}` : ''),
+    login: process.env.LOGIN_DOMAIN || (process.env.BASE_DOMAIN ? `login.${process.env.BASE_DOMAIN}` : ''),
+    main: process.env.MAIN_DOMAIN || (process.env.BASE_DOMAIN ? `main.${process.env.BASE_DOMAIN}` : ''),
+    admin: process.env.ADMIN_DOMAIN || (process.env.BASE_DOMAIN ? `admin.${process.env.BASE_DOMAIN}` : ''),
+    cdn: process.env.CDN_DOMAIN || (process.env.BASE_DOMAIN ? `cdn.${process.env.BASE_DOMAIN}` : ''),
+    auth: process.env.AUTH_DOMAIN || (process.env.BASE_DOMAIN ? `auth.${process.env.BASE_DOMAIN}` : ''),
+    hub: process.env.HUB_DOMAIN || (process.env.BASE_DOMAIN ? `hub.${process.env.BASE_DOMAIN}` : ''),
+    download: process.env.DOWNLOAD_DOMAIN || (process.env.BASE_DOMAIN ? `download.${process.env.BASE_DOMAIN}` : ''),
+    tcp: process.env.TCP_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `connectnow.${process.env.BASE_DOMAIN}` : ''),
+    chat: process.env.CHAT_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `chat.${process.env.BASE_DOMAIN}` : ''),
+    match: process.env.MATCH_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `testconnectnow.${process.env.BASE_DOMAIN}` : '')
   },
   // This process/instance id — presence keys, bus consumer names, match allocation.
   nodeId: process.env.NODE_ID || require('os').hostname()

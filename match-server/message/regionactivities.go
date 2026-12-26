@@ -1,5 +1,10 @@
 package message
 
+import (
+	"os"
+	"strings"
+)
+
 // SyncRegionActivities builds message::DKKNMJDABAC (cmd 176 RUDP_SYNC_REGION_ACTIVITIES).
 //
 // RE'd from the client (FF 1.70.1): serializer DKKNMJDABAC::Serialize @0x36ca1f4, reader
@@ -45,11 +50,21 @@ func SyncRegionActivities(activities []string, styleA, styleB, styleC string, po
 	return w.B
 }
 
+func defaultBannerURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_CDN_URL")), "/"); u != "" {
+		return u + "/assets/branding/banner-main.png"
+	}
+	if h := strings.TrimSpace(os.Getenv("CDN_DOMAIN")); h != "" {
+		return "https://" + h + "/assets/branding/banner-main.png"
+	}
+	return "https://cdn.zyron.site/assets/branding/banner-main.png"
+}
+
 // SyncRegionActivitiesDefault is the minimal "no events to sync" packet: an EMPTY activity list
 // (nothing to parse -> no switch, so no throw risk) + the "DEFAULT" region style + a zeroed
 // sub-message. Sent once per join so the client fires its dynamic-prefab visibility refresh and the
 // map's jump pads / invisible boxes appear. (If a map ever needs live region events, populate the
 // activity list instead.)
 func SyncRegionActivitiesDefault() []byte {
-	return SyncRegionActivities([]string{"DEFAULT"}, "https://cdn.zyron.site/assets/branding/banner-main.png", "", "", RegionActivityPool{})
+	return SyncRegionActivities([]string{"DEFAULT"}, defaultBannerURL(), "", "", RegionActivityPool{})
 }

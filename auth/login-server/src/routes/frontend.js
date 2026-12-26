@@ -101,6 +101,12 @@ function handleBlogCompletionReturn(req, res) {
   return res.redirect("/keys");
 }
 
+const BASE_DOMAIN = (process.env.BASE_DOMAIN || "zyron.site").trim().toLowerCase();
+const HUB_HOST = (process.env.HUB_DOMAIN || `hub.${BASE_DOMAIN}`).trim().toLowerCase();
+const DOWNLOAD_HOST = (process.env.DOWNLOAD_DOMAIN || `download.${BASE_DOMAIN}`).trim().toLowerCase();
+const AUTH_HOST = (process.env.AUTH_DOMAIN || `auth.${BASE_DOMAIN}`).trim().toLowerCase();
+const AUTH_LOGIN_HOST = (process.env.AUTH_LOGIN_DOMAIN || `m.${BASE_DOMAIN}`).trim().toLowerCase();
+
 module.exports = function registerFrontendRoutes(app) {
   // SEO Routes — domain-aware sitemap
   app.get("/robots.txt", (req, res) => {
@@ -109,7 +115,7 @@ module.exports = function registerFrontendRoutes(app) {
   app.get("/sitemap.xml", (req, res) => {
     const host = getCleanHost(req);
     if (
-      host === "hub.zyron.site" ||
+      host === HUB_HOST ||
       host.startsWith("hub.")
     ) {
       return res.type("application/xml").sendFile(KYZE_SITEMAP_PATH);
@@ -139,9 +145,9 @@ module.exports = function registerFrontendRoutes(app) {
     const host = getCleanHost(req);
 
     // ==========================================
-    // [1] download.zyron.site
+    // [1] DOWNLOAD_DOMAIN
     // ==========================================
-    if (host === "download.zyron.site" || host.startsWith("download.")) {
+    if (host === DOWNLOAD_HOST || host.startsWith("download.")) {
       if (req.path.startsWith("/shop"))
         return res.sendFile(resolvePage(path.join(SHOP_DIR, "index.html")));
       if (req.path.startsWith("/reward"))
@@ -165,7 +171,7 @@ module.exports = function registerFrontendRoutes(app) {
       return express.static(DOWNLOAD_DIR)(req, res, next);
     }
 
-    if (host === "hub.zyron.site" || host.startsWith("hub.")) {
+    if (host === HUB_HOST || host.startsWith("hub.")) {
       if (req.path.startsWith("/shop")) {
         return res.sendFile(resolvePage(path.join(SHOP_DIR, "index.html")));
       }
@@ -205,11 +211,11 @@ module.exports = function registerFrontendRoutes(app) {
     }
 
     // ==========================================
-    // [3] auth.zyron.site, login.zyron.site & m.zyron.site
+    // [3] AUTH_DOMAIN, login.* & AUTH_LOGIN_DOMAIN
     // ==========================================
     if (
-      host === "auth.zyron.site" ||
-      host === "m.zyron.site" ||
+      host === AUTH_HOST ||
+      host === AUTH_LOGIN_HOST ||
       host.startsWith("auth.") ||
       host.startsWith("login.") ||
       host.startsWith("m.")

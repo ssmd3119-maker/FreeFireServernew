@@ -120,9 +120,18 @@ const config = Object.freeze({
   // Minimum duration (seconds) required before verifying the completion of the blog/shortener
   KEYS_MIN_VERIFY_SECONDS: readNumber('KEYS_MIN_VERIFY_SECONDS', 15),
 
+  // Public domains & branding URLs
+  BASE_DOMAIN: process.env.BASE_DOMAIN || 'zyron.site',
+  AUTH_DOMAIN: process.env.AUTH_DOMAIN || `auth.${process.env.BASE_DOMAIN || 'zyron.site'}`,
+  HUB_DOMAIN: process.env.HUB_DOMAIN || `hub.${process.env.BASE_DOMAIN || 'zyron.site'}`,
+  DOWNLOAD_DOMAIN: process.env.DOWNLOAD_DOMAIN || `download.${process.env.BASE_DOMAIN || 'zyron.site'}`,
+  CDN_DOMAIN: process.env.CDN_DOMAIN || `cdn.${process.env.BASE_DOMAIN || 'zyron.site'}`,
+  PUBLIC_CDN_URL: (process.env.PUBLIC_CDN_URL || `https://${process.env.CDN_DOMAIN || `cdn.${process.env.BASE_DOMAIN || 'zyron.site'}`}`).replace(/\/+$/, ''),
+
   // Email service (Resend)
   RESEND_API_KEY: process.env.RESEND_API_KEY || '',
-  EMAIL_FROM: process.env.EMAIL_FROM || 'PROJECT KYZE <noreply@zyron.site>',
+  EMAIL_FROM: process.env.EMAIL_FROM || `PROJECT KYZE <noreply@${process.env.BASE_DOMAIN || 'zyron.site'}>`,
+  SUPPORT_EMAIL: process.env.SUPPORT_EMAIL || `support@${process.env.BASE_DOMAIN || 'zyron.site'}`,
 
   // Discord Webhooks for alerts & security audit notifications
   DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL || '',

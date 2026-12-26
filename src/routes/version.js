@@ -140,6 +140,10 @@ router.all(
       process.env.GAME_VERSION || defaultVersion || req.query.version || req.query.v || "1.70.4";
 
 
+    const baseDomain = (process.env.BASE_DOMAIN || (config.domains && config.domains.base) || "zyron.site").trim();
+    const cdnHost = (process.env.CDN_DOMAIN || (config.domains && config.domains.cdn) || `cdn.${baseDomain}`).trim();
+    const cdnBase = (process.env.PUBLIC_CDN_URL || `https://${cdnHost}`).replace(/\/+$/, "");
+
     const data = {
       abhotupdate_cdn_url:
         process.env.ABHOTUPDATE_CDN_URL ||
@@ -152,23 +156,23 @@ router.all(
       backup_appstore_url: process.env.BACKUP_APPSTORE_URL || "",
       backup_cdn_url:
         process.env.BACKUP_CDN_URL ||
-        "https://cdn.zyron.site/live/ABHotUpdates/",
+        `${cdnBase}/live/ABHotUpdates/`,
       billboard_bg_url:
         process.env.BILLBOARD_BG_URL ||
-        "https://cdn.zyron.site/common/OB23/version/Patch_Bg.png",
+        `${cdnBase}/common/OB23/version/Patch_Bg.png`,
       billboard_cdn_url:
         process.env.BILLBOARD_CDN_URL || DEFAULT_BILLBOARD_CDN_URL,
       billboard_msg: billboardMsg,
       cdn_url:
         process.env.CDN_URL ||
-        "https://cdn.zyron.site/live/ABHotUpdates/",
+        `${cdnBase}/live/ABHotUpdates/`,
       client_ip: requestIp,
       code: 0,
       core_ip_list: [
         process.env.PUBLIC_IP || "5.175.223.58",
         "0.0.0.0",
       ],
-      core_url: process.env.CORE_URL || process.env.TCP_PUBLIC_HOST || "connectnow.zyron.site",
+      core_url: process.env.CORE_URL || process.env.TCP_PUBLIC_HOST || (config.domains && config.domains.tcp) || `connectnow.${baseDomain}`,
       country_code: process.env.COUNTRY_CODE || process.env.SERVER_REGION || "ME",
       force_refresh_restype:
         process.env.FORCE_REFRESH_RESTYPE || "optionalavatarres",

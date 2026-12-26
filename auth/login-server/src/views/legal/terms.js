@@ -173,7 +173,7 @@ function renderTerms() {
       </p>
       <ul>
         <li>Client packages are provided solely for compatibility with FreeFireServer and for personal, non-commercial entertainment.</li>
-        <li>You agree to install client files only from our official portals (e.g. <code>download.zyron.site</code>) to ensure integrity and prevent malware risks.</li>
+        <li>You agree to install client files only from our official portals (e.g. <code>${process.env.DOWNLOAD_DOMAIN || `download.${process.env.BASE_DOMAIN || "zyron.site"}`}</code>) to ensure integrity and prevent malware risks.</li>
         <li>You acknowledge that running modified application packages on your Android device or emulator is done at your own risk and discretion.</li>
       </ul>
     </section>
