@@ -22,19 +22,18 @@ const OPEN_MODES = [
     tips: 'RANKED BR',
     game_mode: 1,
     match_mode: 2,
-    is_new: false,
+    is_new: true,
     config_start_time: '2020-01-01 00:00:00',
     config_end_time: '2030-12-31 23:59:59',
     player_count_limit: "1;2;4",
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    // tag 1 put a second ranked mode into the client's top ranked strip, where it
-    // rendered as a blank "BERMUDA" card. As a normal card (tag 0) right after
-    // CS-Ranked it shows with its image like the other modes.
-    sort_id: 2,
+    // sort_id 1 + tag 1: primary ranked slot (matches FF 1.70 BR-Ranked left slot
+    // and avoids two tag:1 cards colliding in the top ranked strip).
+    sort_id: 1,
     visual_map: 'https://images.hdqwalls.com/download/garena-free-fire-2020-4k-rx-2048x2048.jpg',
-    tag: 0,
+    tag: 1,
     version: '',
     is_random: false,
     match_mode_image: '',
@@ -60,10 +59,10 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    // sort_id 1: the big ranked hero card at the top of the lobby.
-    sort_id: 1,
+    // sort_id 2 + tag 2: secondary ranked card so it does not clash with BR-Ranked (tag 1).
+    sort_id: 2,
     visual_map: 'https://images.hdqwalls.com/download/free-fire-max-fire-kickoff-4k-ko-2048x2048.jpg',
-    tag: 1,
+    tag: 2,
     version: '',
     is_random: false,
     match_mode_image: '',
@@ -147,7 +146,7 @@ const OPEN_MODES = [
     tag: 0,
     version: '',
     is_random: false,
-    match_mode_image: 'https://images.hdqwalls.com/download/garena-free-fire-the-shooter-4k-6x-1920x1080.jpg',
+    match_mode_image: '',
     is_force_random: false,
     tips_parameter: '',
     is_live_open: true,
@@ -197,7 +196,7 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    sort_id: 8,
+    sort_id: 7,
     visual_map: '',
     tag: 0,
     version: '',
@@ -278,13 +277,6 @@ const RANKING_LEVEL_LIMITS = [
   {
     match_mode: 1,
     game_mode: 24,
-    guest_level: 1,
-    normal_level: 1,
-    guest_register_need_time: 0,
-    normal_register_need_time: 0
-  },
-  {
-    match_mode: 1,
     guest_level: 1,
     normal_level: 1,
     guest_register_need_time: 0,
