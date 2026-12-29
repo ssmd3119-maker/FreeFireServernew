@@ -987,20 +987,38 @@ func (m *Match) sendPull() {
 // enterPrepare opens the buy phase. On round 1 with too few players it HOLDS Prepare (the player is
 // unfrozen — mask off, shop open, can move at the gate) and shows the "Waiting for players" overlay (GRI
 // field 5) counting down, so the client isn't stuck in the frozen Waiting phase; advancePhase then starts
-// isBR reports whether this match is Battle Royale (Ranked BR = 1, Classic BR = 2).
+// isBR reports whether this match belongs to a Battle Royale game mode (including SpeedRoyale, FateRoyale, TutorialBR).
 func (m *Match) isBR() bool {
-	return m.s != nil && (m.s.player.GameMode == 1 || m.s.player.GameMode == 2)
+	return m.s != nil && isBRMode(m.s.player.GameMode)
+}
+
+// isCS reports whether this match belongs to a Clash Squad mode (CS, TutorialCS, ClanWar, CSHardCore).
+func (m *Match) isCS() bool {
+	return m.s != nil && isCSMode(m.s.player.GameMode)
+}
+
+// isTDM reports whether this match belongs to a TDM / ArmsRace / StrikeOut / BigHead / Control mode.
+func (m *Match) isTDM() bool {
+	return m.s != nil && isTDMMode(m.s.player.GameMode)
+}
+
+// isBombMatch reports whether this match is Bomb Match (GameMode=27).
+func (m *Match) isBombMatch() bool {
+	return m.s != nil && isBombMode(m.s.player.GameMode)
+}
+
+// isUGC reports whether this match is Craftland / UGC / UGCParty.
+func (m *Match) isUGC() bool {
+	return m.s != nil && isUGCMode(m.s.player.GameMode)
 }
 
 // isTraining reports whether this match is Training Grounds (AlphaIsland).
 func (m *Match) isTraining() bool {
-	return m.s != nil && (m.s.player.MapID == 7 || m.s.player.GameMode == 23)
+	return m.s != nil && isTrainingMode(m.s.player.GameMode, m.s.player.MapID)
 }
 
 // isLoneWolf reports whether this match is Lone Wolf 1v1 (43 = CrossRoad, 49 = LabMap).
 func (m *Match) isLoneWolf() bool { return m.s != nil && isLoneWolfMode(m.s.player.GameMode) }
-
-func isLoneWolfMode(gameMode uint32) bool { return gameMode == 43 || gameMode == 49 }
 
 // enterPrepare enters the Prepare phase (CS buy phase / BR Waiting Island countdown): opens
 // the buy phase when players arrive (startBuyPhase) or cancels at the deadline. With enough players, or on

@@ -42,6 +42,18 @@ func (m *Match) broadcastExcept(cmd uint16, payload []byte, except *session) {
 	}
 }
 
+// broadcastToTeamExcept reliably sends a packet only to teammates of except (excluding except itself).
+func (m *Match) broadcastToTeamExcept(cmd uint16, payload []byte, except *session) {
+	if except == nil {
+		return
+	}
+	for _, p := range m.players {
+		if p != except && p.team == except.team && p.out != nil {
+			p.out.send(&packet.Packet{SendOption: packet.SendReliable, Cmd: cmd, Flags: packet.FlagEncrypted, Payload: payload}, "")
+		}
+	}
+}
+
 // deathPos returns the world position to report an entity died / was knocked at: a human's
 // last-known position (it moves — e.g. a zone death where it wandered), or the bot's static spawn.
 func (m *Match) deathPos(entity uint32) message.Vec3 {

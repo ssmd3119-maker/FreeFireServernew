@@ -65,6 +65,21 @@ func (s *session) route(p *packet.Packet) {
 		s.handleUseInventory(p)
 	case packet.CmdTryUseInventory: // 131 — started channelling a consumable
 		s.handleTryUseInventory(p)
+	case packet.CmdCancelUseInventory: // 132 — aborted medkit/consumable channel
+		s.handleCancelUseInventory(p)
+	case packet.CmdMapMarkChanged: // 148 — squad map marker / ping
+		s.handleMapMarkChanged(p)
+	case packet.CmdPlantBomb, packet.CmdTryRemoveBomb, packet.CmdRemoveBomb: // 151-153 — Bomb Match plant/defuse relay
+		s.handleBombRelay(p)
+	case packet.CmdCustomAnimation, packet.CmdPetAction, packet.CmdAimTargetChange, packet.CmdChangeCloth: // 164, 242, 274, 589
+		s.handleGameplayRelay(p)
+	case packet.CmdDoorTakeDamage, packet.CmdOpenWeaponBox: // 200, 536 — destructible door / weapon box cue
+		s.handleGameplayRelay(p)
+	case packet.CmdVehicleReset, packet.CmdVehicleHorn: // 459, 463 — vehicle reset / horn relay
+		s.handleGameplayRelay(p)
+	case packet.CmdUseTeleportDoor: // 466 — teleport door (resets fall tracking)
+		s.highestFallY = s.playerPos.Y
+		s.handleGameplayRelay(p)
 	case packet.CmdEmote: // 369 — play emote: relay the animation to others
 		s.handleEmote(p)
 	case packet.CmdUseActiveSkill: // 244 — trigger active skill (Alok/Chrono/Skyler/etc.)
@@ -99,8 +114,10 @@ func (s *session) route(p *packet.Packet) {
 		s.handleStartClimb(p)
 	case packet.CmdParachuteState: // 194 — parachute state
 		s.handleParachuteState(p)
-	case packet.CmdInteraction: // 390 — interaction
-		s.handleInteraction(p)
+	case packet.CmdGetInCatapult, packet.CmdGetOutCatapult, packet.CmdStartCatapultFalling: // 390-392 — launch pad / catapult
+		s.handleLauncherRelay(p)
+	case packet.CmdGetInCannon, packet.CmdGetOutCannon, packet.CmdCannonFire: // 655, 656, 659 — cannon
+		s.handleLauncherRelay(p)
 	case packet.CmdTrainingReqAddInventory: // 326 — Training: add rack/shop item directly to inventory
 		s.handleTrainingAddInventory(p)
 	case packet.CmdTrainingIntoPortal: // 330 — Training portal; perform server-side zone transition.
@@ -353,18 +370,11 @@ func (s *session) handleClientPos(p *packet.Packet) {
 	// Use these to capture live in-map positions without guessing coordinates.
 	// Format: [COORD_DEBUG] Mode=<name> MapID=<id> GameMode=<id> ent=<hex> pos=(X, Y, Z)
 	if cfg.debugPos {
-		modeName := "UNKNOWN"
-		switch gm := s.player.GameMode; {
-		case gm == 1 || gm == 2:
-			modeName = "BATTLE_ROYALE"
-		case s.player.MapID == 7 || gm == 23:
+		modeName := gameModeName(s.player.GameMode)
+		if isTrainingMode(s.player.GameMode, s.player.MapID) {
 			modeName = "TRAINING"
-		case gm == 47:
+		} else if s.player.GameMode == 47 {
 			modeName = "SNOW_TRAINING"
-		case gm == 15:
-			modeName = "CLASH_SQUAD"
-		case isLoneWolfMode(gm):
-			modeName = "LONE_WOLF"
 		}
 		log.Printf("[COORD_DEBUG] Mode=%s MapID=%d GameMode=%d ent=%#x pos=(%.4f, %.4f, %.4f)",
 			modeName, s.player.MapID, s.player.GameMode, s.entityID,
@@ -688,11 +698,43 @@ func (s *session) handleParachuteState(p *packet.Packet) {
 	}
 }
 
-// handleInteraction handles cmd 390: generic object interaction relay.
-func (s *session) handleInteraction(p *packet.Packet) {
-	log.Printf("[mm-udp] cmd=390 Interaction ent=%#x len=%d payload=%x", s.entityID, len(p.Payload), p.Payload)
+// handleCancelUseInventory handles cmd 132 (RUDP_CANCELUSE_INVENTORY): stop the remote
+// medkit/consumable cure channel immediately instead of waiting for the 6s timeout.
+func (s *session) handleCancelUseInventory(p *packet.Packet) {
 	if s.match != nil {
-		s.match.broadcastExcept(packet.CmdInteraction, p.Payload, s)
+		s.endHealChannel()
+	}
+}
+
+// handleMapMarkChanged handles cmd 148 (RUDP_MAPMARK_CHANGED): relay map markers only
+// to teammates so opposing squads cannot see the sender's pings.
+func (s *session) handleMapMarkChanged(p *packet.Packet) {
+	if s.match != nil {
+		s.match.broadcastToTeamExcept(packet.CmdMapMarkChanged, p.Payload, s)
+	}
+}
+
+// handleBombRelay handles cmds 151-153 (RUDP_PLANTBOMB, RUDP_TRY_REMOVEBOMB, RUDP_REMOVEBOMB).
+func (s *session) handleBombRelay(p *packet.Packet) {
+	if s.match != nil {
+		log.Printf("[mm-udp] cmd=%d BombEvent ent=%#x mode=%s len=%d", p.Cmd, s.entityID, gameModeName(s.player.GameMode), len(p.Payload))
+		s.match.broadcastExcept(p.Cmd, p.Payload, s)
+	}
+}
+
+// handleLauncherRelay handles catapult (390-392) and cannon (655/656/659) events,
+// resetting fall-damage tracking so launches do not trigger false fall damage.
+func (s *session) handleLauncherRelay(p *packet.Packet) {
+	s.highestFallY = s.playerPos.Y
+	if s.match != nil {
+		s.match.broadcastExcept(p.Cmd, p.Payload, s)
+	}
+}
+
+// handleGameplayRelay forwards verified client-initiated cosmetic/world cues to other match players.
+func (s *session) handleGameplayRelay(p *packet.Packet) {
+	if s.match != nil {
+		s.match.broadcastExcept(p.Cmd, p.Payload, s)
 	}
 }
 

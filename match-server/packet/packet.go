@@ -130,6 +130,28 @@ const (
 
 	// Battle Royale specific commands (S→C)
 	CmdAirDrop = 154 // server -> client: RUDP_AIRDROP_START — flies a plane past a point, see message.AirDropStart
+
+	// Additional FF 1.70 gameplay commands verified against dumps/dump.cs (OPNCEEBBMJH).
+	CmdCancelUseInventory   = 132 // client -> server: RUDP_CANCELUSE_INVENTORY — aborted medkit/consumable channel
+	CmdMapMarkChanged       = 148 // bidirectional: RUDP_MAPMARK_CHANGED — squad map marker / ping
+	CmdPlantBomb            = 151 // bidirectional: RUDP_PLANTBOMB — Bomb Match plant event
+	CmdTryRemoveBomb        = 152 // bidirectional: RUDP_TRY_REMOVEBOMB — Bomb Match defuse start
+	CmdRemoveBomb           = 153 // bidirectional: RUDP_REMOVEBOMB — Bomb Match defuse complete
+	CmdCustomAnimation      = 164 // bidirectional: RUDP_CUSTOM_ANIMATION — custom character animation relay
+	CmdDoorTakeDamage       = 200 // bidirectional: RUDP_DOOR_TAKE_DAMAGE — destructible door hit relay
+	CmdPetAction            = 242 // bidirectional: RUDP_PET_ACTION — pet emote/action relay
+	CmdAimTargetChange      = 274 // bidirectional: RUDP_AIM_TARGET_CHANGE — aim target change relay
+	CmdGetInCatapult        = 390 // bidirectional: RUDP_GETIN_CATAPULT (same opcode as CmdInteraction alias)
+	CmdGetOutCatapult       = 391 // bidirectional: RUDP_GETOUT_CATAPULT — exit launch pad
+	CmdStartCatapultFalling = 392 // bidirectional: RUDP_START_CATAPULT_FALLING — launched off catapult
+	CmdVehicleReset         = 459 // client -> server: RUDP_C2S_VEHICLE_RESET — unstuck/reset vehicle
+	CmdVehicleHorn          = 463 // bidirectional: RUDP_C2S_VEHICLE_HORN — honk horn relay
+	CmdUseTeleportDoor      = 466 // bidirectional: RUDP_C2S_USE_TELEPORTDOOR — map teleport door use
+	CmdOpenWeaponBox        = 536 // bidirectional: RUDP_C2S_OPEN_WEAPONBOX — weapon box/crate open cue
+	CmdChangeCloth          = 589 // bidirectional: RUDP_CHANGE_CLOTH — in-game outfit swap relay
+	CmdGetInCannon          = 655 // bidirectional: RUDP_GETIN_CANNON — enter cannon
+	CmdGetOutCannon         = 656 // bidirectional: RUDP_GETOUT_CANNON — exit cannon
+	CmdCannonFire           = 659 // bidirectional: RUDP_CANNON_FIRE — launch from cannon
 )
 
 var (

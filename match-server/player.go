@@ -154,20 +154,20 @@ func choosePlayerSpawn(pl *joinPlayer, used map[csArena]bool) csArena {
 
 	var arena csArena
 
-	// 3. Battle Royale (GameMode 1 = Ranked BR, 2 = Classic BR)
-	if pl.GameMode == 1 || pl.GameMode == 2 {
+	// 3. Battle Royale family (Classic, Ranked, SpeedRoyale, FateRoyale, Zombie BR, TutorialBR, etc.)
+	if isBRMode(pl.GameMode) {
 		// Always start on Waiting Island — the airplane and parachute drop
 		// handle the transition to the actual BR map.
 		pl.SpawnPos, pl.SpawnFace = waitingIslandArena.spawnFor(localFaction)
 		arena = waitingIslandArena
-		log.Printf("[SPAWN] Mode=BR_RANKED Map=%d WaitingIsland pos=(%.1f,%.1f,%.1f)",
-			pl.MapID, pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
+		log.Printf("[SPAWN] Mode=%s Map=%d WaitingIsland pos=(%.1f,%.1f,%.1f)",
+			gameModeName(pl.GameMode), pl.MapID, pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
 
-		// 4. Social / Friendship Island (GameMode 45 Craftland or explicit Social)
-	} else if pl.GameMode == 45 || pl.GameMode == 46 {
+		// 4. Social / Craftland / UGC Island (GameMode 45 UGCParty, 46 UGC, 53 UGCCommon)
+	} else if isUGCMode(pl.GameMode) {
 		pl.SpawnPos, pl.SpawnFace = socialIslandArena.spawnFor(localFaction)
 		arena = socialIslandArena
-		log.Printf("[SPAWN] Mode=SOCIAL_ISLAND pos=(%.1f,%.1f,%.1f)", pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
+		log.Printf("[SPAWN] Mode=%s pos=(%.1f,%.1f,%.1f)", gameModeName(pl.GameMode), pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
 
 		// 5. Snow Training (GameMode 47 or explicit Snow map)
 	} else if pl.GameMode == 47 {

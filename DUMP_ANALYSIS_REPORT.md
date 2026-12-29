@@ -33,7 +33,7 @@
 | :--- | ---: | ---: | ---: | ---: |
 | **HTTP (`ServiceMessageTypeHTTP`)** | **548** | **224** | **+299** (**`523/548` = 95.4%**; `539` total dedicated entries) | **25** *(1 debug bypass, 1 log sink, 15 paid billing/minting, 8 untyped `NO-EPMAP` — see §4)* |
 | **TCP (`EProtocol.Proto`)** | 33 | 7 client req protocols (`MATCHMAKING`, `GROUP`, `ROOM`, `PRESENCE`, `CHANNEL`, `MTP`, `CHAT`) | **`RECONNECTION` (17)** (`CHECK`, `CLEAR`, `GAMEINFO`, `ROOMINFO`) | Server→client push protocols (`STATS`, `FRIEND`, `MAIL`, `CLAN`, `ANTIADDICTION`, etc.) |
-| **UDP (`match-server/`)** | `packet.go` | **96** `Cmd*` constants, all `go test ./...` **PASS** | — | BR multi-human win polish, Bomb Squad, vehicles, `WeaponSkin.csv` parsing |
+| **UDP (`match-server/`)** | `dump.cs` `OPNCEEBBMJH` (526 `RUDP_*` names) | **96** `Cmd*` constants, all `go test ./...` **PASS** | **+19** verified `RUDP_*` constants + **`modes.go`** (`GameMode`/`MatchMode` enums, `isBRMode`/`isCSMode`/`isTDMMode`/`isBombMode`/`isUGCMode`/`isPVEMode`) + `modes_test.go` | Full server-authoritative simulation for vehicles, Bomb Squad timers, ArmsRace progression, PVE/Zombie AI, and client-side-only physics/UI |
 | **Auth (`GarenaMSDK`)** | Native SDK | Social exchange + Discord/email | **Guest login** (`/oauth/guest/register` & `/oauth/guest/token/grant`, `AUTH_ALLOW_GUEST`) | Optional real third-party OAuth verification |
 
 ---
@@ -59,12 +59,21 @@ All request/response message schemas and field names were verified verbatim agai
 - **`src/handlers/ActivityQuestMiscEndpoints.js` (26):** Bingo, activity trigger, treasure box/PR, daily/weekly quests, EP sub status, gift rank reward info, Winner Takes All, mystery/in-game bonus PR, `NewbieChoice`, fullscreen CG, MVP info, weapon skin upgrade, link equip set, pool leaderboard, `NetworkLogEvent`, `Settings`, `Upload`
 - **`src/tcp/handlers/Reconnection.js` (4) + `src/tcp/protocol.js`:** `EProtocol.RECONNECTION = 17` (`CHECK=1`, `CLEAR=2`, `GAMEINFO=3`, `ROOMINFO=4`)
 
-### Batch 3 (4 new HTTP modules + 2 in `TeamCupEndpoints.js` = **136 endpoints**)
+### Batch 3 (`31cff13`, 4 new HTTP modules + 2 in `TeamCupEndpoints.js` = **136 endpoints**)
 - **`src/handlers/ClanWarEndpoints.js` (16):** Full Clan War (`90`–`105`) team lifecycle (create, join, quit, invite, appoint captain, remove member, recruit info, prepare status, awards) backed by Redis hash `ff:clan_war_teams` w/ in-memory fallback
 - **`src/handlers/TeamCupEndpoints.js` (+2):** `ApproveJoinTeamApplication`, `RemoveTeamMember`
-- **`src/handlers/LimitedEventsEndpoints.js` (34):** LimitedEventEP/Inventory/Store (read-only), LimitedChest (info/select/PR), CustomEventProcess, CompletionLottery, ManualWeapon/Map, FestivalAttendance & FestivalItem, PBWSpecialStore, ActGacha, EPTreasureBox, GoogleRewards, NewPlayerLevelUpTaskInfo, InitPoolLeaderboard, PoolLeaderboardClaimReward, DailyCheckInInfo, Retention/RP/GiftRank/MysteryBonus safe handlers
+- **`src/handlers/LimitedEventsEndpoints.js` (34):** LimitedEventEP/Inventory/Store (read-only), LimitedChest (info/select/PR), CustomEventProcess, CompletionLottery, ManualWeapon/Map, FestivalAttendance & FestivalItemInfo, PBWSpecialStore, ActGacha, EPTreasureBox, GoogleRewards, NewPlayerLevelUpTaskInfo, InitPoolLeaderboard, PoolLeaderboardClaimReward, DailyCheckInInfo, Retention/RP/GiftRank/MysteryBonus safe handlers
 - **`src/handlers/EventSystemsEndpoints.js` (36):** Rampage (faction persisted), Goliath + AFK groups, Supercar (car switching persisted), FFWS03 (guessing/cards persisted), MusicFest, HurricaneB
 - **`src/handlers/SeasonalMiniGamesEndpoints.js` (48):** Monopoly, Anniversary, Dispatch, Bounty, MegaPunch, Bermuda, MVP, Booyahday21, Booyahgo, FourSymbols (sign-in persisted), Sutorito (character persisted), MocoMonth (score persisted), Jumpsuit
+
+### Batch 4 (Go `match-server/` Modes & Verified `RUDP_*` Gameplay Sync)
+- **`match-server/modes.go` + `modes_test.go`:** All `GameMode_*` and `MatchMode_*` constants verified from `dumps/dump.cs` + `isBRMode`, `isCSMode`, `isTDMMode`, `isBombMode`, `isLoneWolfMode`, `isUGCMode`, `isPVEMode`, `isTrainingMode`, `gameModeName`. Wired into `match.go`, `player.go`, and `handlers.go` (`COORD_DEBUG`).
+- **`match-server/packet/packet.go` + `handlers.go` + `deathmatch.go`:**
+  - `CmdCancelUseInventory (132)` — fixes stuck remote medkit animation by immediately calling `s.endHealChannel()`
+  - `CmdMapMarkChanged (148)` — squad-only ping relay via new `broadcastToTeamExcept`
+  - `CmdPlantBomb (151)`, `CmdTryRemoveBomb (152)`, `CmdRemoveBomb (153)` — Bomb Match relays
+  - `CmdGetInCatapult (390)`, `CmdGetOutCatapult (391)`, `CmdStartCatapultFalling (392)`, `CmdGetInCannon (655)`, `CmdGetOutCannon (656)`, `CmdCannonFire (659)`, `CmdUseTeleportDoor (466)` — launcher/teleport relays that reset `highestFallY` to prevent bogus fall damage
+  - `CmdCustomAnimation (164)`, `CmdDoorTakeDamage (200)`, `CmdPetAction (242)`, `CmdAimTargetChange (274)`, `CmdVehicleReset (459)`, `CmdVehicleHorn (463)`, `CmdOpenWeaponBox (536)`, `CmdChangeCloth (589)` — verified gameplay relays
 
 ---
 
@@ -74,8 +83,9 @@ All request/response message schemas and field names were verified verbatim agai
 3. **Real-money billing / paid purchases / unverified reward minting (15 — intentionally not granting free items/currency):** `IAPPurchase` (`9`), `PayBundleWindowPurchase` (`12`), `PurchaseLimitedEventEP` (`115`), `SendGift` (`165`), `ExchangeStorePurchase` (`177`), `DiscountStorePurchase` (`234`), `InstallmentPurchase` (`281`), `ClaimSubscription` (`296`), `OfferPurchase` (`298`), `LimitedEventStorePurchase` (`335`), `ClaimPayLevelReward` (`354`), `ClaimVipCardAward` (`511`), `ClaimExpiredVipCardAward` (`513`), `VipCardStorePurchase` (`514`), `PurchaseLimitedChest` (`530`)
 4. **No matching message schema in `protocol/protos/proto.proto` (8 — handled safely by fallback):** `GetActivenessAndRewardInfo` (`64`), `GetActivenessDesc` (`65`), `GetActivenessReward` (`66`), `UpgradeProfile` (`123`), `TransformGeneralDebris` (`200`), `FuzzySearchTeamByName` (`271`), `GetIntimacyAllDesc` (`396`), `SetAccountPrefers` (`528`)
 
-### Other Non-HTTP Items
-- **Go match-server:** `WeaponSkin.csv` clip modifiers, vehicles, multi-human BR win condition polish
-- **Client-side-only native/UI items:** Android GarenaMSDK native library internals, Unity HUD rendering, shaders, and client assets are not server endpoints
+### Other Non-HTTP Gameplay Scope (Honest Reality)
+- **Authoritative mode rules still to build:** full vehicle entity spawning/driving physics, Bomb Squad bomb timer & round-win state machine, ArmsRace weapon-ladder progression, Zombie/PVE AI waves, Ludo/Football/Werewolves mini-game state machines, and BR vending machine/revive-point economy. *(These are large standalone game-server subsystems beyond protocol wiring — each needs its own wire-format check in `libil2cpp.so.c.gz` and dedicated match tests.)*
+- **Client-side-only native/UI items:** Android GarenaMSDK native library internals, Unity HUD rendering, shaders, and client assets are not server endpoints.
+
 
 
