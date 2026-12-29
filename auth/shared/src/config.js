@@ -129,6 +129,8 @@ const config = Object.freeze({
   EMAIL_ENABLED: !!(process.env.RESEND_API_KEY || '').trim(),
   // Lets shop orders complete WITHOUT a real payment. Local testing only.
   SHOP_TEST_MODE: readBool('SHOP_TEST_MODE', false),
+  // Enable native MSDK Guest login (/oauth/guest/register & /oauth/guest/token/grant).
+  ALLOW_GUEST: readBool('AUTH_ALLOW_GUEST', readBool('ALLOW_GUEST', true)),
 
   OAUTH_STATE_SECRET: process.env.OAUTH_STATE_SECRET,
 

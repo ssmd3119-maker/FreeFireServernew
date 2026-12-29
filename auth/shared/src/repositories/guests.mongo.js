@@ -51,6 +51,11 @@ function createGuestsRepoMongo(db) {
     return collection.findOne({ open_id: openId }, { projection: AUTH_PROJECTION });
   }
 
+  async function findByUid(uid) {
+    if (!/^\d{1,18}$/.test(String(uid))) return null;
+    return collection.findOne({ uid: String(uid) }, { projection: AUTH_PROJECTION });
+  }
+
   async function findByAccessToken(token) {
     return collection.findOne({ access_token: token }, { projection: AUTH_PROJECTION });
   }
@@ -182,6 +187,7 @@ function createGuestsRepoMongo(db) {
     findByUsername,
     findByEmail,
     findByOpenId,
+    findByUid,
     findByAccessToken,
     findByRefreshToken,
     findByAccessAndRefreshToken,

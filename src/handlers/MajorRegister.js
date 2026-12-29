@@ -29,7 +29,7 @@ async function handleMajorRegister(reqObj, ctx) {
   const banned = await gate.checkBan(openId, null);
   if (banned) return gate.reject(ctx, banned);
 
-  const account = await getRepo().createFromLogin(reqObj);
+  const account = await getRepo().createFromLogin({ ...reqObj, open_id: openId });
   ctx.logger.info(`[login] MajorRegister uid=${account.uid} open_id=${account.open_id}`);
   return {
     account_id: account.uid,

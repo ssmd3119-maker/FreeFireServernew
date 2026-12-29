@@ -83,6 +83,7 @@ x-auth: &auth
     # DB_NAME are the fallback used only when DATABASE_URL is empty.
     DATABASE_URL: ${DATABASE_URL:-}
     AUTH_PG_SCHEMA: ${AUTH_PG_SCHEMA:-auth}
+    AUTH_ALLOW_GUEST: ${AUTH_ALLOW_GUEST:-true}
     MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
     DB_NAME: ${DB_NAME:-libmadoka_auth}
     APP_ID: ${APP_ID:?set APP_ID in .env}

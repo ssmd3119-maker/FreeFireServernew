@@ -30,9 +30,13 @@
 
 const crypto = require('crypto');
 const {
+  config,
   createRateLimiter,
   asyncHandler,
   generateToken,
+  generateOpenId,
+  hashPassword,
+  verifyPassword,
   issueTokens,
   nowSeconds,
   createGuestsRepo,
@@ -210,14 +214,123 @@ module.exports = function registerSdkRoutes(app, { guests, accounts }) {
 
   const post = (p, h) => app.all(p, rateLimit, asyncHandler(h));
 
-  // --- Guest login ---------------------------------------------------------
-  // BLOCKED: only Facebook (email/password) login is allowed.
+  // --- Guest login (Garena MSDK platform=4) --------------------------------
+  // Flow matching FF 1.70.0 GarenaMSDKMgr:
+  //   1) POST /oauth/guest/register     { password?, client_type?, source? }
+  //      -> creates a platform=4 guest with scrypt-hashed password, returns { uid, password, open_id }
+  //   2) POST /oauth/guest/token/grant  { uid, password, client_id?, response_type?, scope? }
+  //      -> verifies uid belongs to a platform=4 guest & password matches, returns OAuth token bundle
+  // Toggle via AUTH_ALLOW_GUEST (or ALLOW_GUEST) env var (default: true).
   post('/oauth/guest/register', async (req, res) => {
-    return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    if (!config.ALLOW_GUEST) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
+    const b = req.body || {};
+    const q = req.query || {};
+    const rawPassword = String(b.password || q.password || '').trim();
+    const guestPassword = rawPassword.length >= 6 && rawPassword.length <= 256
+      ? rawPassword
+      : crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPassword(guestPassword);
+    const openId = `guest-${generateOpenId()}`;
+    const now = nowSeconds();
+    const nowIso = new Date(now * 1000).toISOString();
+    const ip = req.ip || null;
+
+    const user = await withUidRetry(async () => {
+      const uid = await nextUid(guests);
+      const guestDoc = {
+        open_id: openId,
+        uid,
+        dc_id: null,
+        dc_handle: null,
+        dc_email: null,
+        renovation: false,
+        access_token: null,
+        refresh_token: null,
+        access_expiry: null,
+        refresh_expiry: null,
+        create_time: now,
+        last_login: null,
+        last_ip: null,
+        registered_at: nowIso,
+        registered_ip: ip,
+        renovated_at: null,
+        renovated_ip: null,
+        password_hash: passwordHash,
+        platform: 4,
+      };
+      const accountDoc = {
+        open_id: openId,
+        uid,
+        nickname: null,
+        banned: false,
+        ban_reason: null,
+        authorized: true,
+        under_analysis: false,
+        created_at: nowIso,
+      };
+      await guests.insertUser(guestDoc);
+      await accounts.insertAccount(accountDoc);
+      return guestDoc;
+    });
+
+    req.log && req.log.info({ uid: user.uid, open_id: openId }, 'guest registered');
+    return res.status(200).json({
+      status: 0,
+      code: 0,
+      result: 0,
+      uid: Number(user.uid),
+      password: guestPassword,
+      open_id: openId,
+    });
   });
 
   post('/oauth/guest/token/grant', async (req, res) => {
-    return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    if (!config.ALLOW_GUEST) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
+    const b = req.body || {};
+    const q = req.query || {};
+    const rawUid = String(b.uid || q.uid || '').trim();
+    const rawPassword = String(b.password || q.password || '').trim();
+
+    if (!rawUid || !rawPassword || !/^\d{1,18}$/.test(rawUid)) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
+
+    const user = await guests.findByUid(rawUid);
+    // Security: ONLY allow platform=4 (Guest) rows with a valid scrypt password hash.
+    if (!user || user.renovation === true || user.platform !== 4 || !user.password_hash) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
+    if (!verifyPassword(rawPassword, user.password_hash)) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
+
+    const now = nowSeconds();
+    const tokenSet = await issueTokens(guests, user.open_id, { ip: req.ip || null, now });
+    req.log && req.log.info({ uid: user.uid, open_id: user.open_id }, 'guest token granted');
+
+    return res.status(200).json({
+      status: 0,
+      code: 0,
+      result: 0,
+      open_id: user.open_id,
+      openid: user.open_id,
+      access_token: tokenSet.access_token,
+      refresh_token: tokenSet.refresh_token,
+      expiry_time: tokenSet.access_expiry,
+      expires_in: Math.max(0, tokenSet.access_expiry - now),
+      refresh_expiry_time: tokenSet.refresh_expiry,
+      token_type: 'Bearer',
+      platform: 4,
+      main_active_platform: 4,
+      uid: Number(user.uid),
+      account_id: Number(user.uid),
+      scope: ['get_user_info', 'get_friends', 'payment', 'send_request'],
+      create_time: tokenSet.create_time,
+    });
   });
 
   // --- Token refresh -------------------------------------------------------
@@ -255,9 +368,12 @@ module.exports = function registerSdkRoutes(app, { guests, accounts }) {
       return res.status(200).json({ error: 'invalid_grant', code: 2017 });
     }
     const now = nowSeconds();
+    if (typeof user.access_expiry === 'number' && now > user.access_expiry) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
+    }
     // Previously hardcoded to 4 (Garena) for every account, so the client
     // always showed the Garena logo/icon regardless of how the player
-    // actually logged in. Report the platform stored at login instead, defaulting to 1 (Facebook).
+    // actually logged in. Report the platform stored at login instead, defaulting to 3 (Facebook).
     const platform = typeof user.platform === 'number' ? user.platform : 3;
     return res.status(200).json({
       expiry_time: user.access_expiry,
