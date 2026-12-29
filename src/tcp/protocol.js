@@ -53,5 +53,7 @@ module.exports = {
   EChannelErr: enumValues('tcp.EChannel.ErrCode'),
   EChannelType: enumValues('tcp.EChannel.ChannelType'),
   EChat: enumValues('tcp.EChat.Proto'),
+  // Reconnection enum (EProtocol.RECONNECTION=17)
+  EReconnection: enumValues('tcp.EReconnection.Proto'),
   enumValues
 };

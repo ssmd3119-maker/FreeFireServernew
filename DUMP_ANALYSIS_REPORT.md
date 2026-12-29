@@ -29,10 +29,10 @@
 
 ## 2. Server Coverage Summary
 
-| Layer | Total in `dump.cs` / Spec | Dedicated Handlers Before | Newly Added in This Update | Remaining (via fallback / future) |
+| Layer | Total in `dump.cs` / Spec | Dedicated Handlers Before | Newly Added (Batch 1 + Batch 2) | Remaining (via fallback / future) |
 | :--- | ---: | ---: | ---: | ---: |
-| **HTTP (`ServiceMessageTypeHTTP`)** | **548** | **224** | **+16** (+ `_shared.js` & `GetFriend.js` updated) | ~308 *(mostly IAP/billing, seasonal limited events, cup/clan-war, legacy events — served by `AllFreeFireEndpoints.js`)* |
-| **TCP (`EProtocol.Proto`)** | 33 | 7 client req protocols (`MATCHMAKING`, `GROUP`, `ROOM`, `PRESENCE`, `CHANNEL`, `MTP`, `CHAT`) | — | Server→client push protocols (`STATS`, `FRIEND`, `MAIL`, `CLAN`, `ANTIADDICTION`, etc.) + `RECONNECTION` (17) |
+| **HTTP (`ServiceMessageTypeHTTP`)** | **548** | **224** | **+163** (`387/548` covered; `394` total dedicated entries) | **161** *(mostly seasonal limited events, real-money IAP/billing, Clan War — served by `AllFreeFireEndpoints.js` fallback)* |
+| **TCP (`EProtocol.Proto`)** | 33 | 7 client req protocols (`MATCHMAKING`, `GROUP`, `ROOM`, `PRESENCE`, `CHANNEL`, `MTP`, `CHAT`) | **`RECONNECTION` (17)** (`CHECK`, `CLEAR`, `GAMEINFO`, `ROOMINFO`) | Server→client push protocols (`STATS`, `FRIEND`, `MAIL`, `CLAN`, `ANTIADDICTION`, etc.) |
 | **UDP (`match-server/`)** | `packet.go` | **96** `Cmd*` constants, all `go test ./...` **PASS** | — | BR multi-human win polish, Bomb Squad, vehicles, `WeaponSkin.csv` parsing |
 | **Auth (`GarenaMSDK`)** | Native SDK | Social exchange + Discord/email | **Guest login** (`/oauth/guest/register` & `/oauth/guest/token/grant`, `AUTH_ALLOW_GUEST`) | Optional real third-party OAuth verification |
 
@@ -40,41 +40,31 @@
 
 ## 3. Newly Implemented Handlers (From `dump.cs` + `proto.proto`)
 
-All request/response message schemas were verified verbatim against `protocol/protos/proto.proto` (note `AllFreeFireEndpoints.js` marks `fallback: true`, so dedicated handlers take priority automatically):
+All request/response message schemas and field names were verified verbatim against `protocol/protos/proto.proto` (note `AllFreeFireEndpoints.js` marks `fallback: true`, so dedicated handlers take priority automatically):
 
-### Cloud Settings & Privacy
-- `QueryOrUploadSettingsInfo` (`CSPlayerSettingsReq` → `CSSettingsTransferRes`) — 128 KB cap, stores HUD/sensitivity settings
-- `QueryOrDownloadSettingsInfo` (`CSDownloadPlayerSettingsReq` → `CSPlayerSettingsRes`) — returns exact `SettingsTransferStatus` (`1/2/3`)
-- `SetHideMyLobbyInPrefers` (`CSSetHideMyLobbyInPrefersReq` → `Empty`)
+### Batch 1 (`39a413f`, 18 new files + `_shared.js` & `GetFriend.js`)
+- **Cloud Settings & Privacy:** `QueryOrUploadSettingsInfo`, `QueryOrDownloadSettingsInfo`, `SetHideMyLobbyInPrefers`
+- **Social, Blocklist, Aliases & Star Friends:** `BlockPlayer`, `CancelBlock`, `GetBlockedIDs`, `GetBlockList`, `SetFriendAlias`, `RemoveFriendAlias`, `DeclineAllFriendRequests`, `AddStarFriend`, `RemoveStarFriend`, `GetFriend` (updated)
+- **Profile, Avatars, Cosmetics & Heroic History:** `ChoosePin`, `ChooseRankingCards`, `SetVehicleDisplay`, `GetHideAvatar`, `GetHeroicInfo`, `BatchGetSelectedProfiles`
 
-### Social, Blocklist, Aliases & Star Friends
-- `BlockPlayer` (`CSBlockPlayerReq` → `Empty`) — prevents self-block, max 200
-- `CancelBlock` (`CSDeleteBlockPlayerReq` → `Empty`)
-- `GetBlockedIDs` (`Empty` → `CSGetBlockedPlayerRes`)
-- `GetBlockList` (`AccountInfoBasicBundleRes`)
-- `SetFriendAlias` (`CSSetFriendAliasReq` → `AccountFriendRes`) — max 32 chars, max 200
-- `RemoveFriendAlias` (`CSRemoveFriendAliasReq` → `AccountFriendRes`)
-- `DeclineAllFriendRequests` (`Empty`)
-- `AddStarFriend` (`CSAddStarFriendReq` → `AccountFriendRes`) — max 20
-- `RemoveStarFriend` (`CSRemoveStarFriendReq` → `AccountFriendRes`)
-- `GetFriend` (updated) — now returns real `star_friends` and `friends_alias_info`
-
-### Profile, Avatars, Cosmetics & Heroic History
-- `ChoosePin` (`CSChoosePinReq` → `CSGetSelectedItemsRes`) + added `pin_id` to `_shared.js` `buildSelectedItems`
-- `ChooseRankingCards` (`CSChooseRankingCardsReq` → `CSGetSelectedItemsRes`) + added `ranking_cards` to `_shared.js` `buildSelectedItems`
-- `SetVehicleDisplay` (`CSSetVehicleDisplayReq` → `Empty`) — wired directly to existing `GetLoginData.js:174`
-- `GetHideAvatar` (`CSGetHideAvatarRes`)
-- `GetHeroicInfo` (`AccountIDReq` → `CSGetHeroicInfoRes`) — reads `_brRanking.state` & `_boRanking.normalize`
-- `BatchGetSelectedProfiles` (`CSBatchGetProfileReq` → `CSBatchGetProfileRes`) — max 50 IDs
+### Batch 2 (9 new HTTP modules = **145 endpoints** + TCP `RECONNECTION` = **4 subcommands**)
+- **`src/handlers/SpecialFriendsEndpoints.js` (7):** `GetSpecialFriendsState`, `GetSpecialFriendList`, `GetAccountSpecialFriendApps`, `DeclineSpecialFriendRequest`, `CallbackDismissSpecialFriendRequest`, `RegisterAsMentor`, `FriendInvite`
+- **`src/handlers/ChummyEndpoints.js` (18):** `CreateOrDismissSpecialRelation`, `ConfirmSpecialRelationRequest`, `GetIntimacyRankAwardInfo`, `ClaimIntimacyAward`, `GetAllChummyDesc`, `GetChummyState`, `GetRecommendedMentorList`, `GetRecommendedStudentList`, `RequestAddingChummy`, `RequestDismissChummy`, `ConfirmAddingChummy`, `DeclineAddingChummy`, `ConfirmDismissChummy`, `DeclineDismissChummy`, `RevokeDismissChummyRequest`, `GetChummyRequests`, `GetChummyIntimacyAwardInfo`, `ClaimChummyIntimacyAward`
+- **`src/handlers/TeamCupEndpoints.js` (32):** Full Team lifecycle (15, Redis hash `ff:teams` w/ in-memory fallback), Championship (5), and Cup Team core (12, Redis hash `ff:cup_teams`)
+- **`src/handlers/CupTeamExtrasEndpoints.js` (11):** `GetCupTeamApplicantList`, `GetCupTeamInvitationList`, `GetSentCupTeamInvitationList`, `ApproveJoinCupTeamApplication`, `DeclineJoinCupTeamApplication`, `InviteToCupTeam`, `ApproveJoinCupTeamInvitation`, `DeclineJoinCupTeamInvitation`, `RemoveCupTeamMember`, `ToggleCupTicket`, `ClaimCupReward`
+- **`src/handlers/StoresVipEndpoints.js` (14):** `GetCardsAndIAPInfo`, `GetPayBundleWindowDesc`, `GetDiscountStore`, `GetExchangeStore`, `GetInstallmentStore`, `GetSubscribeStore`, `GetVipCardDescs`, `GetVipCardInfo`, `GetVipCardStoreInfo`, `GetTopupEventInfo`, `GetGiftRankDesc`, `GetRebateSubscriptionBonusStatus`, `OpenBundle`, `OpenOptionalBundle` *(ownership-checked, no free minting)*
+- **`src/handlers/ProgressionAwakenEndpoints.js` (14):** `GetWeaponSkinOpenTime`, `UpgradeWeaponSkin`, `GetAvatarAwakenTaskInfo`, `RefreshAvatarAwakenTaskInfo`, `GetAvatarAwakenComicInfo`, `UnlockAvatarAwakenComic`, `ClaimAwakenTaskRewards`, `GetAwakenAvatarByAwakenComic`, `GetLegendClothesDesc`, `ChoosePVEPrimaryWeapon`, `GetMatchDailyBonus`, `SendMatchLikeInfo` *(increments target `liked` with per-match dedup)*, `ResetNeedLastSeasonInfo`, `GetEPDebrisIngame`
+- **`src/handlers/PeriodicMiscEndpoints.js` (12):** `ReportWorkshopCode`, `GetAccountFreshInfo`, `SetAntiAddictionAgeState`, `GetAccountLifeSeasonStats`, `GetGameBonusEventDesc`, `GetLadderMatchLeaderBoardRank`, `GetLeaderBoardThresholdScore`, `GetPlayerPeriodicRankingInfo`, `InitPlayerPeriodicRankingInfo`, `GetPlayerPeriodicRankingInfoByAccountID`, `GetCurOrRecentPeriodicRankingConfig`, `GetReturnPlayerDesc`
+- **`src/handlers/ClanExtrasEndpoints.js` (11):** `GetClanRaceInfo`, `ClaimClanRaceAward`, `GetClanLuckyBagsInfo`, `DrawClanLuckyBag`, `BatchDrawClanLuckyBag`, `GetClanNews`, `ApplyForDeputyCaptain`, `ExchangeClanBadge`, `GetRecommendedPlayersByCondition`, `UpdateAuthInspect`, `ActivateAccount`
+- **`src/handlers/ActivityQuestMiscEndpoints.js` (26):** `GetBingoRewardsInfo`, `FlipBingo`, `GetBingoRewards`, `FinishBingoActivity`, `ActivityTrigger`, `GetTreasureBox`, `GetTreasureBoxPR`, `GetDailyQuestRewards`, `GetEPSubscriptionBonusStatus`, `GetWeeklyChallengeProcessRewards`, `GetGiftRankRewardInfo`, `GetWinnerTakesAllInfo`, `GetMysteryBonusProbability`, `GetInGameBonusPR`, `GetBigEventTokenTipsDesc`, `NewbieChoice`, `GetFullscreenCg`, `GetMVPInfo`, `GetWeaponSkinUpgrade`, `GetLinkEquipSet`, `GetPoolLeaderboard`, `GetPoolLeaderboardSetting`, `GetPoolLeaderboardClaimedReward`, `NetworkLogEvent`, `Settings`, `Upload`
+- **`src/tcp/handlers/Reconnection.js` (4) + `src/tcp/protocol.js`:** `EProtocol.RECONNECTION = 17` (`CHECK=1`, `CLEAR=2`, `GAMEINFO=3`, `ROOMINFO=4` backed by `rooms.roomIdOf`/`rooms.get`)
 
 ---
 
-## 4. Remaining High-Value Gaps (Future Phases)
-- **Clan War / Guild War** (`90`–`105`, ~16 endpoints)
-- **Cup / Championship Teams** (`255`–`285`, `465`–`487`, ~30 endpoints)
-- **Special Friends / Mentor** (`389`–`404`)
-- **VIP Cards / Subscriptions / Pay Levels** (`509`–`514`, `294`–`296`, `354`)
-- **Weapon Skin Upgrades** (`317`–`319`)
-- **Real-Money / Exchange / Discount Stores** (`175`–`177`, `233`–`234`, `329`, `335`)
-- **TCP `RECONNECTION` (`EProtocol.RECONNECTION = 17`)** handler wiring
+## 4. Remaining Gaps (161 `ServiceMessageTypeHTTP` Entries + Runtime Items)
+- **Clan War / Guild War** (`90`–`105`, ~16 endpoints — absent from `endpoint_map.json`, require custom state machine)
+- **Real-money billing / paid purchases & currency-granting claims** (`IAPPurchase`, `PayBundleWindowPurchase`, `DiscountStorePurchase`, `ExchangeStorePurchase`, `InstallmentPurchase`, `OfferPurchase`, `ClaimSubscription`, `ClaimPayLevelReward`, `ClaimVipCardAward`, `ClaimExpiredVipCardAward`, `VipCardStorePurchase`, `SendGift`, etc.) — intentionally not wired to mint unverified items/diamonds
+- **Seasonal limited-time events** (Goliath, Supercar, FFWS03, MusicFest, Rampage, LimitedEventEP/Inventory/Store/Chest, CustomEventProcess, HurricaneB, CompletionLottery, FestivalAttendance, ManualWeapon/Map)
 - **Go match-server:** `WeaponSkin.csv` clip modifiers, vehicles, multi-human BR win condition polish
+- **Client-side-only native/UI items:** Android GarenaMSDK native library internals, Unity HUD rendering, shaders, and client assets are not server endpoints
+
