@@ -50,8 +50,15 @@ async function handler(reqObj, ctx) {
     if (!onlineSet.has(acc.uid)) p.update_time = p.last_login_at || 0;
     return p;
   });
+  const aliasMap = account.friend_aliases && typeof account.friend_aliases === 'object' ? account.friend_aliases : {};
+  const friends_alias_info = Object.entries(aliasMap)
+    .map(([id, alias]) => ({ account_id: Number(id), alias: String(alias || '') }))
+    .filter((e) => Number.isSafeInteger(e.account_id) && e.account_id > 0 && e.alias);
+  const star_friends = Array.isArray(account.star_friends)
+    ? account.star_friends.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+    : [];
   ctx.logger.info(`[ported] GetFriend uid=${account.uid} -> ${friends.length} friends (${onlineSet.size} online)`);
-  return { friends, star_friends: [], friends_alias_info: [] };
+  return { friends, star_friends, friends_alias_info };
 }
 
 module.exports = {

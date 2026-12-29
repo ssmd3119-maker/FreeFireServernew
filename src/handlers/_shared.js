@@ -114,7 +114,9 @@ function buildSelectedItems(acc) {
     slots: Array.isArray(si.slots) ? si.slots : [],
     shows: Array.isArray(si.shows) ? si.shows : [],
     // Selected lobby/game backpack. This is a real SelectedItems field in 1.69.1.
-    game_bag_show: Number(si.game_bag_show || acc.game_bag_show || 0)
+    game_bag_show: Number(si.game_bag_show || acc.game_bag_show || 0),
+    pin_id: Number(si.pin_id || 0),
+    ranking_cards: Array.isArray(si.ranking_cards) ? si.ranking_cards : []
   };
   if (Array.isArray(si.loadouts) && si.loadouts.length) {
     out.loadouts = si.loadouts.map((id) => ({ loadout_id: id }));
