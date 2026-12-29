@@ -223,6 +223,44 @@ async function getTeamApplicantListByTeamID(reqObj, ctx) {
   return { infos: accts.map((a) => buildAccountInfoBasic(a)) };
 }
 
+async function approveJoinTeamApplication(reqObj, ctx) {
+  const account = requireAccount(ctx);
+  if (!account) return {};
+  const teamId = Number((reqObj && reqObj.team_id) || account.team_id || 0);
+  const applicantId = Number((reqObj && reqObj.applicant_id) || 0);
+  const team = await readObj(TEAM_HASH, memTeams, teamId);
+  if (!team || !applicantId || Number(team.captain_id) !== Number(account.uid)) return {};
+  if (!team.applicants.map(Number).includes(applicantId)) return {};
+  team.applicants = team.applicants.filter((id) => Number(id) !== applicantId);
+  if (!team.member_ids.map(Number).includes(applicantId) && team.member_ids.length < 6) {
+    team.member_ids.push(applicantId);
+    const applicant = await getRepo().getById(applicantId);
+    if (applicant) {
+      applicant.team_id = teamId;
+      await getRepo().save(applicant);
+    }
+  }
+  await writeObj(TEAM_HASH, memTeams, teamId, team);
+  return {};
+}
+
+async function removeTeamMember(reqObj, ctx) {
+  const account = requireAccount(ctx);
+  if (!account) return {};
+  const teamId = Number((reqObj && reqObj.team_id) || account.team_id || 0);
+  const removeeId = Number((reqObj && reqObj.removee_id) || 0);
+  const team = await readObj(TEAM_HASH, memTeams, teamId);
+  if (!team || !removeeId || removeeId === Number(account.uid) || Number(team.captain_id) !== Number(account.uid)) return {};
+  team.member_ids = team.member_ids.filter((id) => Number(id) !== removeeId);
+  await writeObj(TEAM_HASH, memTeams, teamId, team);
+  const target = await getRepo().getById(removeeId);
+  if (target && Number(target.team_id) === teamId) {
+    target.team_id = 0;
+    await getRepo().save(target);
+  }
+  return {};
+}
+
 async function declineJoinTeamApplication(reqObj, ctx) {
   const account = requireAccount(ctx);
   if (!account) return {};
@@ -495,6 +533,8 @@ module.exports = {
     { endpoint: 'QuitTeam', reqType: 'CSQuitTeamReq', resType: 'Empty', handler: quitTeam },
     { endpoint: 'DismissTeam', reqType: 'CSDismissTeamReq', resType: 'Empty', handler: dismissTeam },
     { endpoint: 'GetTeamApplicantListByTeamID', reqType: 'TeamIDReq', resType: 'AccountInfoBasicBundleRes', handler: getTeamApplicantListByTeamID },
+    { endpoint: 'ApproveJoinTeamApplication', reqType: 'CSApproveJoinApplicationReq', resType: 'Empty', handler: approveJoinTeamApplication },
+    { endpoint: 'RemoveTeamMember', reqType: 'CSRemoveTeamMemberReq', resType: 'Empty', handler: removeTeamMember },
     { endpoint: 'DeclineJoinTeamApplication', reqType: 'CSDeclineJoinApplicationReq', resType: 'Empty', handler: declineJoinTeamApplication },
     { endpoint: 'InviteToTeam', reqType: 'CSInviteToTeamReq', resType: 'Empty', handler: inviteToTeam },
     { endpoint: 'ApproveJoinTeamInvitation', reqType: 'CSApproveInviteToTeamReq', resType: 'Empty', handler: approveJoinTeamInvitation },
