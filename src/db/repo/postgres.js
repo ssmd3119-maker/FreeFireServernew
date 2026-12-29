@@ -10,14 +10,13 @@
 // pulls in the SQLite module. Step 3 extracts them to a store-agnostic accountDoc
 // module so the Postgres path no longer depends on better-sqlite3.
 const { Pool } = require('pg');
-const Redis = require('ioredis');
 
 const { DEFAULT_PLAYER, deriveOpenId } = require('../player');
 const logger = require('../../logger');
-const REDIS_URL = process.env.REDIS_URL || '';
-let epRedis = null;
-function epRedisClient() { if (!REDIS_URL) return null; if (!epRedis) epRedis = new Redis(REDIS_URL); return epRedis; }
-const { isEligibleMatch, applyProgress, ensureState } = require('../../ep/missions');
+const { state: brRankState, rankFromPoints, isBRRanked } = require('../../handlers/_brRanking');
+const { normalize: normalizeBORanking, applyResult: applyBOResult, RANK_UP_GEMS } = require('../../handlers/_boRanking');
+const { isEligibleMatch, matchProgress, applyProgress, collect: collectEPMissions } = require('../../ep/missions');
+const { applyMatch, collect: collectMissions } = require('../../events');
 
 // Turn an accounts row into the rich player document. `state` (JSONB) is already
 // a parsed object from node-postgres; overlay the authoritative index columns.
@@ -29,7 +28,11 @@ function rowToAccount(row) {
   acc.account_id = Number(row.account_id);
   // The relational PostgreSQL clan_id column is authoritative for membership
   // lookups. Do not synthesize or write state.clan here; this is read-only.
-  if (row.clan_id != null) acc.clan_id = Number(row.clan_id);
+  if (row.clan_id != null) {
+    acc.clan_id = Number(row.clan_id);
+    // Kicked, or the guild was dismissed: forget the copy kept in the profile.
+    if (acc.clan && Number(acc.clan.id || 0) !== acc.clan_id) { acc.clan = null; acc.clan_name = ''; acc.member_type = 0; }
+  }
   if (row.open_id != null) acc.open_id = row.open_id;
   if (row.token != null) acc.token = row.token;
   if (row.token_created_at != null) acc.token_created_at = Number(row.token_created_at);
@@ -46,7 +49,7 @@ function denorm(account) {
     device_id: account.device_id ?? null,
     client_version: account.client_version ?? null,
     level: account.level ?? 1,
-    clan_id: (account.clan && account.clan.id) || account.clan_id || 0,
+    clan_id: Number(account.clan_id != null ? account.clan_id : (account.clan && account.clan.id)) || 0,
     token: account.token ?? null,
     token_created_at: account.token_created_at ?? 0
   };
@@ -74,7 +77,37 @@ class PostgresRepo {
   async getByOpenId(openId) {
     if (!openId) return null;
     const { rows } = await this.pool.query('SELECT * FROM accounts WHERE open_id = $1', [openId]);
-    return rowToAccount(rows[0]);
+    if (rows[0]) return rowToAccount(rows[0]);
+    // A login that the player linked to an account (MajorGuestBind, MajorSecondaryAccountBind).
+    const linked = await this.pool.query(
+      `SELECT a.* FROM accounts a JOIN account_identities i ON i.account_id = a.account_id
+        WHERE i.open_id = $1 ORDER BY i.updated_at DESC LIMIT 1`, [openId]);
+    return rowToAccount(linked.rows[0]);
+  }
+
+  /** Link another login (open_id) to an account. One login belongs to one account only. */
+  async bindIdentity(accountId, kind, openId, platformType, accessToken) {
+    const now = Math.floor(Date.now() / 1000);
+    const { rowCount } = await this.pool.query(
+      `INSERT INTO account_identities(account_id, identity_kind, open_id, platform_type, access_token, created_at, updated_at)
+       SELECT $1::bigint, $2::text, $3::text, $4::int, $5::text, $6::bigint, $6::bigint
+        WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE open_id = $3::text AND account_id <> $1::bigint)
+          AND NOT EXISTS (SELECT 1 FROM account_identities WHERE open_id = $3::text AND account_id <> $1::bigint)
+       ON CONFLICT (account_id, identity_kind) DO UPDATE
+         SET open_id = EXCLUDED.open_id, platform_type = EXCLUDED.platform_type,
+             access_token = EXCLUDED.access_token, updated_at = EXCLUDED.updated_at`,
+      [accountId, kind, openId, platformType || 0, accessToken, now]
+    );
+    return rowCount ? { ok: true } : { ok: false, reason: 'IDENTITY_ALREADY_BOUND' };
+  }
+
+  /** Soft delete: the account is marked and signed out, its data stays so that a new login brings it back. */
+  async deleteAccount(accountId) {
+    const { rowCount } = await this.pool.query(
+      'UPDATE accounts SET deleted_at = $2, token = NULL WHERE account_id = $1',
+      [accountId, Math.floor(Date.now() / 1000)]
+    );
+    return rowCount > 0;
   }
 
   // Batch fetch — replaces the N+1 per-id loops in the friend/clan fan-outs. Uses
@@ -276,9 +309,11 @@ class PostgresRepo {
     await this.pool.query(`ALTER TABLE match_results ADD COLUMN IF NOT EXISTS game_mode INTEGER NOT NULL DEFAULT 15`);
     await this.pool.query(`ALTER TABLE match_results ADD COLUMN IF NOT EXISTS match_mode INTEGER NOT NULL DEFAULT 1`);
     await this.pool.query(`ALTER TABLE match_results ADD COLUMN IF NOT EXISTS map_id INTEGER NOT NULL DEFAULT 1`);
+    // Battle Royale: final place, participants, seconds survived, ranked points around the match.
+    for (const col of ['placement', 'participants', 'survival', 'points_before', 'points_after']) {
+      await this.pool.query(`ALTER TABLE match_results ADD COLUMN IF NOT EXISTS ${col} INTEGER NOT NULL DEFAULT 0`);
+    }
   }
-
-  async _redisGet(key) { const r = epRedisClient(); return r ? r.get(key) : null; }
 
   async applyEPMissionProgress(client, accountId, progress, mode) {
     if (!isEligibleMatch(mode)) return [];
@@ -290,15 +325,45 @@ class PostgresRepo {
     if (!rows.length) return [];
 
     const account = rows[0].state && typeof rows[0].state === 'object' ? rows[0].state : {};
-    ensureState(account);
     const changed = applyProgress(account, progress);
-    if (!changed.length) return [];
+    const collected = collectEPMissions(account);
+    if (!changed.length && !collected.ids.length) return [];
+    if (collected.ids.length) {
+      logger.info(`[ep] uid=${accountId} missions ${collected.ids.join(',')} collected: +${collected.badges} medals +${collected.gems} diamonds`);
+    }
 
     await client.query(
       'UPDATE accounts SET state = $2::jsonb WHERE account_id = $1',
       [accountId, JSON.stringify(account)]
     );
-    return changed;
+    return collected.ids.length ? Object.assign(changed, { wallet: account, items: collected.items }) : changed;
+  }
+
+  // Daily and weekly missions (src/events): one more match, its kills, win, mode and time played.
+  async applyDailyMissions(client, accountId, pr, mode, detail) {
+    const { rows } = await client.query('SELECT state FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+    if (!rows.length) return [];
+    const account = rows[0].state && typeof rows[0].state === 'object' ? rows[0].state : {};
+    const gameMode = Number(mode && mode.game_mode || 0);
+    const changed = applyMatch(account, {
+      kills: pr.kills,
+      win: !!pr.win,
+      br: gameMode === 1 || gameMode === 2,
+      cs: gameMode === 15,
+      seconds: detail && detail.duration_seconds
+    });
+    const done = collectMissions(account);
+    const keys = ['daily_events', 'weekly_events'];
+    if (done.ids.length) keys.push('coins', 'gems', 'wallet', 'backpack');
+    await client.query(
+      "UPDATE accounts SET state = COALESCE(state, '{}'::jsonb) || $2::jsonb WHERE account_id = $1",
+      [accountId, JSON.stringify(Object.fromEntries(keys.map((k) => [k, account[k]])))]
+    );
+    const list = [...changed.filter((m) => !done.ids.includes(m.id)), ...done.infos];
+    if (!done.ids.length) return list;
+    logger.info(`[events] uid=${accountId} missions ${done.ids.join(',')} collected`);
+    const items = done.awards.items.map((i) => [i.id, account.backpack.items.find((v) => Number(v.id) === i.id).cnt]);
+    return Object.assign(list, { wallet: account, items });
   }
 
   /**
@@ -368,7 +433,27 @@ class PostgresRepo {
     };
   }
 
-  async settleMatchResult(matchId, pr, mode = null) {
+  // Adds the points of one ranked Battle Royale match; the tier follows from the points.
+  async applyBRRankPoints(client, accountId, delta) {
+    const { rows } = await client.query('SELECT state FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+    if (!rows.length) return null;
+    const before = brRankState(rows[0].state || {});
+    const points = Math.max(0, before.ranking_points + delta);
+    const rank = rankFromPoints(points);
+    await client.query(
+      `UPDATE accounts SET state = COALESCE(state, '{}'::jsonb) || $2::jsonb WHERE account_id = $1`,
+      [accountId, JSON.stringify({
+        ranking_points: points,
+        rank,
+        max_rank: Math.max(before.max_rank, rank),
+        max_ranking_points: Math.max(before.max_ranking_points, points)
+      })]
+    );
+    return { points_before: before.ranking_points, points_after: points, rank_before: before.rank, rank_after: rank };
+  }
+
+  // detail: the counters of the match server that PlayerResult has no field for (settlement.js reads them).
+  async settleMatchResult(matchId, pr, mode = null, detail = {}) {
     await this.ensureMatchResultsTable();
     const client = await this.pool.connect();
     try {
@@ -377,18 +462,22 @@ class PostgresRepo {
       const ins = await client.query(
         `INSERT INTO match_results
            (match_id, account_id, coins, kills, deaths, win, rank_points, xp, damage,
-            settled_at, game_mode, match_mode, map_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            settled_at, game_mode, match_mode, map_id, placement, participants, survival)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          ON CONFLICT (match_id, account_id) DO NOTHING
          RETURNING account_id`,
         [String(matchId), pr.account_id, pr.coins | 0, pr.kills | 0, pr.deaths | 0,
           !!pr.win, pr.rank_points | 0, pr.xp | 0, pr.damage | 0, settledAt,
           mode ? Number(mode.game_mode || 15) : 15,
           mode ? Number(mode.match_mode || 1) : 1,
-          mode ? Number(mode.map_id || 1) : 1]
+          mode ? Number(mode.map_id || 1) : 1,
+          Number(detail.placement || 0), Number(detail.participants || 0), Number(detail.survival_seconds || 0)]
       );
       const fresh = ins.rows.length === 1; // 0 rows on conflict = already settled
       let credited = false;
+      let br = null;
+      let missions = [];
+      let medalsNow = null;
       if (fresh) {
         // Guild EXP is earned from kills in every settled match except Training.
         // Battle Royale is intentionally allowed here as long as it reaches the
@@ -401,33 +490,20 @@ class PostgresRepo {
           }
         }
 
-        // EP missions are deliberately limited to ordinary CS, ranked CS and custom rooms.
-        // Training and Battle Royale never reach this progress path. Match-side counters are
-        // stored in a short-lived Redis key so the bus PlayerResult wire format stays unchanged.
-        let epProgress = { matches: 1, kills: Math.max(0, Number(pr.kills || 0)), wins: pr.win ? 1 : 0, medkits: 0, gloo_walls: 0, play_minutes: 0 };
-        if (isEligibleMatch(mode)) {
-          try {
-            const raw = await this._redisGet(`epmatch:${String(matchId)}:${Number(pr.account_id)}`);
-            if (raw) {
-              const x = JSON.parse(raw);
-              epProgress.medkits = Math.max(0, Number(x.medkits || 0));
-              epProgress.gloo_walls = Math.max(0, Number(x.gloo_walls || 0));
-              epProgress.play_minutes = Math.max(0, Math.floor(Number(x.duration_seconds || 0) / 60));
-            }
-          } catch (_) {}
-        }
-        await this.applyEPMissionProgress(client, pr.account_id, epProgress, mode);
+        // EP missions count Clash Squad and Battle Royale (see isEligibleMatch), never Training.
+        const epProgress = matchProgress(pr, detail, mode);
+        const ep = await this.applyEPMissionProgress(client, pr.account_id, epProgress, mode);
+        if (ep.wallet) medalsNow = { ...ep.wallet, uid: Number(pr.account_id), missionItems: ep.items };
+        if (!training) missions = await this.applyDailyMissions(client, pr.account_id, pr, mode, detail);
 
-        // Ranked Bermuda (game_mode=1, match_mode=2) uses the existing generic
-        // BR ranking_points field. The Go match server supplies +1 on a ranked win.
-        if (mode && Number(mode.game_mode) === 1 && Number(mode.match_mode) === 2 && (pr.rank_points | 0) > 0) {
-          await client.query(
-            `UPDATE accounts
-                SET state = jsonb_set(COALESCE(state, '{}'::jsonb), '{ranking_points}',
-                  to_jsonb(COALESCE((state->>'ranking_points')::bigint, 0) + $2::bigint), true)
-              WHERE account_id = $1`,
-            [pr.account_id, pr.rank_points | 0]
-          );
+        if (isBRRanked(mode)) {
+          br = await this.applyBRRankPoints(client, pr.account_id, pr.rank_points | 0);
+          if (br) {
+            await client.query(
+              'UPDATE match_results SET points_before = $3, points_after = $4 WHERE match_id = $1 AND account_id = $2',
+              [String(matchId), pr.account_id, br.points_before, br.points_after]
+            );
+          }
         }
 
         const history = JSON.stringify({
@@ -437,7 +513,8 @@ class PostgresRepo {
           match_mode: mode ? Number(mode.match_mode || 1) : 1,
           group_mode: 1,
           game_mode: mode ? Number(mode.game_mode || 15) : 15,
-          map_id: mode ? Number(mode.map_id || 1) : 1
+          map_id: mode ? Number(mode.map_id || 1) : 1,
+          placement: Number(detail.placement || 0), player_count: Number(detail.participants || 0)
         });
         await client.query(
           `UPDATE accounts
@@ -452,7 +529,13 @@ class PostgresRepo {
         credited = (pr.coins | 0) > 0;
       }
       await client.query('COMMIT');
-      return { fresh, credited };
+      // Mission rewards to show at once; the match coins were added after the missions were read.
+      let rewarded = null;
+      if (missions.wallet) {
+        const w = missions.wallet;
+        rewarded = { uid: Number(pr.account_id), coins: Number(w.coins || 0) + (pr.coins | 0), gems: Number(w.gems || 0), items: missions.items };
+      }
+      return { fresh, credited, br, missions, medalsNow, rewarded };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -904,7 +987,8 @@ class PostgresRepo {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
     const { rows } = await this.pool.query(
       `SELECT match_id, account_id, coins, kills, deaths, win,
-              rank_points, xp, damage, settled_at, game_mode, match_mode, map_id
+              rank_points, xp, damage, settled_at, game_mode, match_mode, map_id,
+              placement, participants, survival, points_before, points_after
          FROM match_results
         WHERE account_id = $1
         ORDER BY settled_at DESC NULLS LAST, match_id DESC
@@ -918,13 +1002,32 @@ class PostgresRepo {
     await this.ensureMatchResultsTable();
     const { rows } = await this.pool.query(
       `SELECT match_id, account_id, coins, kills, deaths, win,
-              rank_points, xp, damage, settled_at, game_mode, match_mode, map_id
+              rank_points, xp, damage, settled_at, game_mode, match_mode, map_id,
+              placement, participants, survival, points_before, points_after
          FROM match_results
         WHERE account_id = $1 AND match_id = $2
         LIMIT 1`,
       [Number(accountId), String(matchId)]
     );
     return rows[0] || null;
+  }
+
+  // Totals of one player in one mode. matchMode 0 = every match_mode except CS ranked (6).
+  async getModeStats(accountId, gameMode, matchMode) {
+    await this.ensureMatchResultsTable();
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::int AS games, COUNT(*) FILTER (WHERE win)::int AS wins,
+              COALESCE(SUM(kills),0)::int AS kills, COALESCE(SUM(deaths),0)::int AS deaths,
+              COALESCE(SUM(damage),0)::int AS damage, COALESCE(SUM(survival),0)::int AS survival,
+              COALESCE(MAX(kills),0)::int AS max_kills, COALESCE(MAX(damage),0)::int AS max_damage,
+              COUNT(*) FILTER (WHERE placement > 0 AND placement <= CEIL(participants * 0.1))::int AS top10,
+              COUNT(*) FILTER (WHERE placement > 0 AND placement <= CEIL(participants * 0.5))::int AS top50
+         FROM match_results
+        WHERE account_id = $1 AND game_mode = $2
+          AND (match_mode = $3 OR ($3 = 0 AND match_mode <> 6))`,
+      [Number(accountId), Number(gameMode), Number(matchMode)]
+    );
+    return rows[0];
   }
 
   // --- BO / CS-RATING settlement -------------------------------------------
@@ -965,59 +1068,12 @@ class PostgresRepo {
 
       const state = (row.rows[0].state && typeof row.rows[0].state === 'object')
         ? row.rows[0].state : {};
-      const current = state.bo_ranking && typeof state.bo_ranking === 'object'
-        ? state.bo_ranking : {};
-
-      const MIN_RANK = 5;
-      const MAX_RANK = 25;
-      const STARS = 5;
-
-      let rank = Number.isFinite(Number(current.rank)) ? Math.trunc(Number(current.rank)) : MIN_RANK;
-      let star = Number.isFinite(Number(current.star)) ? Math.trunc(Number(current.star)) : 0;
-      rank = Math.min(MAX_RANK, Math.max(MIN_RANK, rank));
-      star = Math.min(STARS - 1, Math.max(0, star));
-
-      const beforeRank = rank;
-      const beforeStar = star;
+      const before = { ...normalizeBORanking(state) };
+      const cs = applyBOResult(state, pr);
       const win = !!pr.win;
-
-      // Exactly one star for every BO-RATING victory. Losses do not remove stars.
-      if (win && rank < MAX_RANK) {
-        star += 1;
-        if (star >= STARS) {
-          star = 0;
-          rank += 1;
-        }
-      } else if (win && rank === MAX_RANK) {
-        star = Math.min(STARS - 1, star + 1);
-      }
-
-      const games = Math.max(0, Number(current.games_played) || 0) + 1;
-      const wins = Math.max(0, Number(current.wins) || 0) + (win ? 1 : 0);
-      const kills = Math.max(0, Number(current.kills) || 0) + Math.max(0, Number(pr.kills) || 0);
-      const deaths = Math.max(0, Number(current.deaths) || 0) + Math.max(0, Number(pr.deaths) || 0);
-      const damage = Math.max(0, Number(current.damage) || 0) + Math.max(0, Number(pr.damage) || 0);
-      const points = (rank - MIN_RANK) * STARS + star;
-      const maxRank = Math.max(MIN_RANK, Number(current.max_rank) || MIN_RANK, rank);
-      const delta = points - ((beforeRank - MIN_RANK) * STARS + beforeStar);
-
-      const cs = {
-        season_id: 1,
-        ranking_points: points,
-        rank,
-        star,
-        max_rank: Math.min(MAX_RANK, maxRank),
-        peak_rank_pos: Math.max(0, Number(current.peak_rank_pos) || 0),
-        games_played: games,
-        wins,
-        kills,
-        deaths,
-        damage,
-        hang_ups: Math.max(0, Number(current.hang_ups) || 0),
-        is_hang_up_ban: !!current.is_hang_up_ban,
-        star_protect_points: Math.max(0, Number(current.star_protect_points) || 0),
-        cs_ranking_bot_points: Math.max(0, Number(current.cs_ranking_bot_points) || 0)
-      };
+      const delta = cs.ranking_points - before.ranking_points;
+      const reward = cs.rank > before.rank ? RANK_UP_GEMS * (cs.rank - before.rank) : 0;
+      const gemsAfter = Math.max(0, Number(state.gems) || 0) + reward;
 
       const inserted = await client.query(
         `INSERT INTO bo_rating_match_results
@@ -1027,7 +1083,7 @@ class PostgresRepo {
          ON CONFLICT (match_id, account_id) DO NOTHING
          RETURNING account_id`,
         [String(matchId), accountId, Number(pr.kills || 0), Number(pr.deaths || 0),
-          win, Number(pr.damage || 0), delta, beforeRank, rank, beforeStar, star, Date.now()]
+          win, Number(pr.damage || 0), delta, before.rank, cs.rank, before.star, cs.star, Date.now()]
       );
 
       // Idempotency: only the first delivery changes the account.
@@ -1037,25 +1093,27 @@ class PostgresRepo {
       }
 
       await client.query(
-        `UPDATE accounts
-            SET state = jsonb_set(
-              jsonb_set(
-                jsonb_set(COALESCE(state, '{}'::jsonb), '{bo_ranking}', $2::jsonb, true),
-                '{bo_rank}', to_jsonb($3::int), true),
-              '{bo_ranking_points}', to_jsonb($4::int), true)
-          WHERE account_id = $1`,
-        [accountId, JSON.stringify(cs), rank, points]
+        `UPDATE accounts SET state = COALESCE(state, '{}'::jsonb) || $2::jsonb WHERE account_id = $1`,
+        [accountId, JSON.stringify({
+          bo_ranking: cs, bo_rank: cs.rank, bo_star: cs.star, bo_ranking_points: cs.ranking_points,
+          cs_rank: cs.rank, cs_star: cs.star, cs_ranking_points: cs.ranking_points, cs_max_rank: cs.max_rank,
+          ...(reward ? { gems: gemsAfter } : {})
+        })]
       );
 
       await client.query('COMMIT');
       return {
         fresh: true,
         updated: true,
-        rank_before: beforeRank,
-        rank_after: rank,
-        star_before: beforeStar,
-        star_after: star,
-        ranking_delta: delta
+        rank_before: before.rank,
+        rank_after: cs.rank,
+        star_before: before.star,
+        star_after: cs.star,
+        points_before: before.ranking_points,
+        points_after: cs.ranking_points,
+        ranking_delta: delta,
+        diamond_reward: reward,
+        gems_after: gemsAfter
       };
     } catch (err) {
       await client.query('ROLLBACK');

@@ -7,7 +7,7 @@
     <link
       rel="icon"
       type="image/png"
-      href="https://cdn.zyron.site/assets/branding/logo.png"
+      href="logo.png"
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -633,7 +633,7 @@
         <div class="brand-row" style="margin-bottom: 6px">
           <img
             class="brand-logo"
-            src="https://cdn.zyron.site/assets/branding/logo.png"
+            src="logo.png"
             alt="KYZE"
           />
           <div>
@@ -675,7 +675,7 @@
         <div class="brand-row">
           <img
             class="brand-logo"
-            src="https://cdn.zyron.site/assets/branding/logo.png"
+            src="logo.png"
             alt="KYZE"
           />
           <div>
@@ -739,11 +739,10 @@
             <div class="actions">
               <div class="seg" id="autoRefreshSeg">
                 <button type="button" data-ms="0">Off</button>
-                <button type="button" data-ms="5000">5s</button>
-                <button type="button" data-ms="10000" class="active">
-                  10s
+                <button type="button" data-ms="2000" class="active">
+                  Live
                 </button>
-                <button type="button" data-ms="30000">30s</button>
+                <button type="button" data-ms="10000">10s</button>
               </div>
               <button class="btn secondary small" onclick="loadDash()">
                 Refresh Now
@@ -753,7 +752,7 @@
           <div class="field" style="max-width: 340px">
             <input
               id="onlineFilter"
-              placeholder="Filter online by UID or node..."
+              placeholder="Filter online by UID or name..."
               oninput="renderOnline()"
             />
           </div>
@@ -967,25 +966,25 @@ You have received a reward from the KYZE administration team.</textarea
             <div class="actions" style="margin-bottom: 14px">
               <a
                 class="btn secondary small"
-                href="https://hub.zyron.site"
+                href="/go/home"
                 target="_blank"
                 >Portal (hub)</a
               >
               <a
                 class="btn secondary small"
-                href="https://auth.zyron.site"
+                href="/go/login"
                 target="_blank"
                 >Auth</a
               >
               <a
                 class="btn secondary small"
-                href="https://download.zyron.site"
+                href="/go/download"
                 target="_blank"
                 >Download</a
               >
               <a
                 class="btn secondary small"
-                href="https://cdn.zyron.site/assets/branding/logo.png"
+                href="logo.png"
                 target="_blank"
                 >CDN Logo</a
               >
@@ -1114,15 +1113,35 @@ You have received a reward from the KYZE administration team.</textarea
         .querySelectorAll(".nav button")
         .forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
 
-      let refreshMs = 10000;
+      // The tab on screen follows the server. The next request starts after the last one is answered.
+      let refreshMs = 2000;
+      let refreshRun = 0;
       function setupAutoRefresh() {
-        if (refreshTimer) clearInterval(refreshTimer);
-        if (refreshMs > 0) {
-          refreshTimer = setInterval(() => {
-            if ($("dash").classList.contains("active")) loadDash(true);
-          }, refreshMs);
-        }
+        const run = ++refreshRun;
+        clearTimeout(refreshTimer);
+        if (!refreshMs) return;
+        const tick = async () => {
+          const on = (id) => $(id).classList.contains("active");
+          if (!document.hidden) {
+            try {
+              if (on("dash")) await loadDash(true);
+              else if (on("rooms")) await loadRooms(true);
+              else if (on("players")) await refreshPlayer();
+              $("serverBadge").textContent = "Live";
+              $("serverBadge").style.opacity = 1;
+            } catch (x) {
+              if (/unauthorized/i.test(x.message)) return location.reload();
+              $("serverBadge").textContent = "Reconnecting";
+              $("serverBadge").style.opacity = 0.5;
+            }
+          }
+          if (run === refreshRun) refreshTimer = setTimeout(tick, refreshMs);
+        };
+        refreshTimer = setTimeout(tick, refreshMs);
       }
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && !$("app").classList.contains("hidden")) setupAutoRefresh();
+      });
       document.querySelectorAll("#autoRefreshSeg button").forEach((b) => {
         b.onclick = () => {
           document
@@ -1160,7 +1179,8 @@ You have received a reward from the KYZE administration team.</textarea
           onlineCache = o.online || [];
           renderOnline();
         } catch (x) {
-          if (!silent) toast(x.message, true);
+          if (silent) throw x;
+          toast(x.message, true);
         }
       }
 
@@ -1170,7 +1190,7 @@ You have received a reward from the KYZE administration team.</textarea
           ? onlineCache.filter(
               (x) =>
                 String(x.uid).includes(f) ||
-                String(x.node || "")
+                String(x.nickname || "")
                   .toLowerCase()
                   .includes(f),
             )
@@ -1180,7 +1200,7 @@ You have received a reward from the KYZE administration team.</textarea
             .map(
               (x) =>
                 `<span class="pill ok">
-          <b class="mono">${x.uid}</b> · ${esc(x.node || "node")}
+          <b class="mono">${x.uid}</b> · ${esc(x.nickname || "?")} · LVL ${x.level} · ${x.in_match ? "in match" : "lobby"}
           <button class="btn secondary small" style="padding:2px 7px" onclick="inspectFromAnywhere(${x.uid})">Edit</button>
           <button class="btn danger small" style="padding:2px 7px" onclick="kick(${x.uid})">Kick</button>
         </span>`,
@@ -1234,10 +1254,50 @@ You have received a reward from the KYZE administration team.</textarea
         }
       }
 
+      let openUid = 0;
+      let playerFields = {};
+      function fieldsOf(a) {
+        return {
+          pNick: { key: "nickname", shown: a.nickname },
+          pLevel: { key: "level", shown: a.level },
+          pExp: { key: "exp", shown: a.exp },
+          pRole: { key: "role", shown: a.role },
+          pGems: { key: "gems", shown: a.gems },
+          pCoins: { key: "coins", shown: a.coins },
+          pBrPts: { key: "br_points", shown: a.br.ranking_points },
+          pCsRank: { key: "cs_rank", shown: a.cs.rank },
+          pCsStar: { key: "cs_star", shown: a.cs.star },
+        };
+      }
+      // Live values of the open player. A field the admin has changed or is typing in is left alone.
+      async function refreshPlayer() {
+        const uid = openUid;
+        if (!uid || !$("pNick")) return;
+        const a = (await api("/api/accounts/" + uid)).account;
+        if (uid !== openUid) return;
+        const now = fieldsOf(a);
+        for (const id in now) {
+          const el = $(id);
+          if (document.activeElement !== el && el.value === String(playerFields[id].shown)) {
+            el.value = now[id].shown;
+            playerFields[id] = now[id];
+          }
+        }
+        $("pBrRank").textContent = "rank " + a.br.rank;
+        $("pOnline").textContent = a.online ? "ONLINE" : "OFFLINE";
+        $("pOnline").className = "pill" + (a.online ? " ok" : "");
+        for (const [id, v] of [["jsonInv", a.inventory], ["jsonMail", a.mails], ["jsonEp", a.ep_challenges]]) {
+          const text = JSON.stringify(v, null, 2);
+          if ($(id).textContent !== text) $(id).textContent = text;
+        }
+      }
+
       async function openPlayer(uid) {
         try {
           const j = await api("/api/accounts/" + uid);
           const a = j.account;
+          openUid = a.uid;
+          playerFields = fieldsOf(a);
           rememberUid(a.uid);
           $("playerEditor").classList.remove("hidden");
           $("playerEditor").innerHTML = `
@@ -1245,7 +1305,7 @@ You have received a reward from the KYZE administration team.</textarea
             <div>
               <h2 style="margin:0">${esc(a.nickname)} <span class="pill mono">UID ${a.uid}</span></h2>
               <div class="actions" style="margin-top:8px">
-                <span class="pill ${a.online ? "ok" : ""}">${a.online ? "ONLINE" : "OFFLINE"}</span>
+                <span id="pOnline" class="pill ${a.online ? "ok" : ""}">${a.online ? "ONLINE" : "OFFLINE"}</span>
                 ${a.banned ? '<span class="pill bad">BANNED</span>' : ""}
                 <button class="btn secondary small" onclick="copyText('${a.uid}')">Copy UID</button>
               </div>
@@ -1263,12 +1323,9 @@ You have received a reward from the KYZE administration team.</textarea
             <div class="field"><label>Role</label><input id="pRole" type="number" value="${a.role}"></div>
             <div class="field"><label>Diamonds</label><input id="pGems" type="number" value="${a.gems}"></div>
             <div class="field"><label>Coins</label><input id="pCoins" type="number" value="${a.coins}"></div>
-            <div class="field"><label>Rank</label><input id="pRank" type="number" value="${a.rank}"></div>
-            <div class="field"><label>CS Rank</label><input id="pCsRank" type="number" value="${a.cs_ranking?.rank || a.cs_rank || 0}"></div>
-            <div class="field"><label>CS Points</label><input id="pCsPts" type="number" value="${a.cs_ranking?.ranking_points || a.cs_ranking_points || 0}"></div>
-            <div class="field"><label>BR Rank</label><input id="pBoRank" type="number" value="${a.bo_ranking?.rank || 0}"></div>
-            <div class="field"><label>BR Points</label><input id="pBoPts" type="number" value="${a.bo_ranking?.ranking_points || 0}"></div>
-            <div class="field"><label>BR Stars</label><input id="pBoStars" type="number" value="${a.bo_ranking?.stars || 0}"></div>
+            <div class="field"><label>BR Points (<span id="pBrRank">rank ${a.br.rank}</span>)</label><input id="pBrPts" type="number" min="1" value="${a.br.ranking_points}"></div>
+            <div class="field"><label>CS Rank (1–19)</label><input id="pCsRank" type="number" min="1" max="19" value="${a.cs.rank}"></div>
+            <div class="field"><label>CS Stars</label><input id="pCsStar" type="number" min="0" value="${a.cs.star}"></div>
           </div>
 
           <div class="actions" style="margin-top:6px">
@@ -1322,24 +1379,12 @@ You have received a reward from the KYZE administration team.</textarea
       }
 
       async function savePlayer(uid) {
-        const bo = {
-          rank: +$("pBoRank").value,
-          ranking_points: +$("pBoPts").value,
-          stars: +$("pBoStars").value,
-        };
-        const body = {
-          uid,
-          nickname: $("pNick").value,
-          level: +$("pLevel").value,
-          exp: +$("pExp").value,
-          role: +$("pRole").value,
-          gems: +$("pGems").value,
-          coins: +$("pCoins").value,
-          rank: +$("pRank").value,
-          cs_rank: +$("pCsRank").value,
-          cs_ranking_points: +$("pCsPts").value,
-          bo_ranking: bo,
-        };
+        // Send only what was edited, so a match that ended meanwhile is not overwritten.
+        const body = { uid };
+        for (const [id, f] of Object.entries(playerFields)) {
+          if ($(id).value !== String(f.shown)) body[f.key] = id === "pNick" ? $(id).value : +$(id).value;
+        }
+        if (Object.keys(body).length === 1) return toast("Nothing changed");
         try {
           await api("/api/player/update", {
             method: "POST",
@@ -1459,7 +1504,7 @@ You have received a reward from the KYZE administration team.</textarea
         }
       }
 
-      async function loadRooms() {
+      async function loadRooms(silent = false) {
         try {
           const j = await api("/api/rooms");
           $("roomsList").innerHTML =
@@ -1487,6 +1532,7 @@ You have received a reward from the KYZE administration team.</textarea
               })
               .join("") || '<div class="muted">No active rooms</div>';
         } catch (x) {
+          if (silent) throw x;
           $("roomsList").innerHTML =
             `<div class="notice">${esc(x.message)}</div>`;
         }

@@ -13,7 +13,7 @@
  * so the whole team enters the match together (same as GroupStart behavior).
  */
 
-const { EProtocol, EMatchmaking, EGroupErr } = require('../protocol');
+const { EProtocol, EMatchmaking, EGroup, EGroupErr } = require('../protocol');
 const matchmaker = require('../matchmaker');
 const groups = require('../groups');
 
@@ -40,13 +40,18 @@ function handler(reqObj, ctx) {
       return {};
     }
 
+    // Prefer the player's latest MatchmakingStartReq mode over any stale mode saved on the group.
     const groupMode = {
-      map_id: (Array.isArray(group.map_ids) && group.map_ids[0]) || mode.map_id,
-      game_mode: group.game_mode != null ? group.game_mode : mode.game_mode,
+      map_id: (Array.isArray(reqObj.map_ids) && reqObj.map_ids[0]) || (Array.isArray(group.map_ids) && group.map_ids[0]) || mode.map_id,
+      game_mode: reqObj.game_mode != null ? mode.game_mode : (group.game_mode != null ? group.game_mode : mode.game_mode),
       group_mode: group.group_mode != null ? group.group_mode : 3,
-      match_mode: group.match_mode != null ? group.match_mode : mode.match_mode,
-      difficulty: group.difficulty != null ? group.difficulty : mode.difficulty
+      match_mode: reqObj.match_mode != null ? mode.match_mode : (group.match_mode != null ? group.match_mode : mode.match_mode),
+      difficulty: reqObj.difficulty != null ? mode.difficulty : (group.difficulty != null ? group.difficulty : mode.difficulty)
     };
+    group.game_mode = groupMode.game_mode;
+    group.match_mode = groupMode.match_mode;
+    group.map_ids = [groupMode.map_id];
+    group.difficulty = groupMode.difficulty;
 
     // Enqueue ALL members together so the whole team enters the same match
     if (Array.isArray(group.members)) {

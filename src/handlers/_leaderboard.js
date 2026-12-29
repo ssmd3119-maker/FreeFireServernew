@@ -2,6 +2,7 @@
 
 const { getRepo } = require('../db/repo');
 const { requireAccount, buildAccountInfoBasic } = require('./_shared');
+const { state: brState } = require('./_brRanking');
 
 function n(v, d = 0) {
   const x = Number(v);
@@ -13,8 +14,8 @@ function makeScoreColumn(mainType) {
     case 1: return 'ranking_points';
     case 2: return 'kills';
     case 3: return 'wins';
-    case 4: return 'kills';
-    case 5: return 'wins';
+    case 4: return 'casual_kills';
+    case 5: return 'casual_wins';
     case 6: return 'ep_badges';
     case 11: return 'cs_kills';
     case 12: return 'cs_wins';
@@ -23,6 +24,10 @@ function makeScoreColumn(mainType) {
     default: return 'ep_badges';
   }
 }
+
+const BR_RANKED = 'm.game_mode = 1 AND m.match_mode = 2';
+const CS_RANKED = 'm.game_mode = 15 AND m.match_mode = 6';
+const CASUAL = 'm.game_mode <> 23 AND m.match_mode NOT IN (2, 6)';
 
 async function queryRows(req, ctx) {
   const repo = getRepo();
@@ -49,11 +54,13 @@ async function queryRows(req, ctx) {
   const scoreExpr = {
     ep_badges: `COALESCE(NULLIF(a.state->>'ep_current_badge_count','')::bigint, 0)`,
     ranking_points: `COALESCE(NULLIF(a.state->>'ranking_points','')::bigint, 0)`,
-    kills: `COALESCE(SUM(m.kills), 0)`,
-    wins: `COALESCE(SUM(CASE WHEN m.win THEN 1 ELSE 0 END), 0)`,
-    cs_kills: `COALESCE(SUM(m.kills), 0)`,
-    cs_wins: `COALESCE(SUM(CASE WHEN m.win THEN 1 ELSE 0 END), 0)`,
-    cs_points: `COALESCE(SUM(m.rank_points), 0)`
+    kills: `COALESCE(SUM(m.kills) FILTER (WHERE ${BR_RANKED}), 0)`,
+    wins: `COUNT(*) FILTER (WHERE ${BR_RANKED} AND m.win)`,
+    casual_kills: `COALESCE(SUM(m.kills) FILTER (WHERE ${CASUAL}), 0)`,
+    casual_wins: `COUNT(*) FILTER (WHERE ${CASUAL} AND m.win)`,
+    cs_kills: `COALESCE(SUM(m.kills) FILTER (WHERE ${CS_RANKED}), 0)`,
+    cs_wins: `COUNT(*) FILTER (WHERE ${CS_RANKED} AND m.win)`,
+    cs_points: `COALESCE(NULLIF(a.state->>'bo_ranking_points','')::bigint, 0)`
   }[scoreColumn];
 
   args.push(pageSize, offset);
@@ -118,8 +125,8 @@ function rowToItem(row, pos) {
     account_profile: {
       basic_info: buildAccountInfoBasic(account),
       stat,
-      rank: Number(account.rank || 1),
-      ranking_points: Number(account.ranking_points || row.total_rank_points || 0)
+      rank: brState(account).rank,
+      ranking_points: brState(account).ranking_points
     }
   };
 }

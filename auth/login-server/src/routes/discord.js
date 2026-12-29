@@ -122,28 +122,29 @@ module.exports = function registerDiscordRoute(app, { guests, accounts, pairings
         }));
       }
 
-      // Role gate — only enforced when the role id is configured in .env.
+      // Role gate. Fails closed: without a configured role AND guild nobody can
+      // become an admin through Discord.
       const requiredRole = config.ADMIN_DISCORD_ROLE_ID;
-      if (requiredRole) {
-        let authorized = false;
+      let authorized = false;
+      if (requiredRole && config.ADMIN_DISCORD_GUILD_ID) {
         try {
           const member = await fetchGuildMember(config.ADMIN_DISCORD_GUILD_ID, discordUser.id);
-          authorized = !!(member && member.roles.includes(requiredRole));
+          authorized = !!(member && member.roles && member.roles.includes(requiredRole));
         } catch (err) {
           req.log && req.log.warn({ err, dc_id: discordUser.id }, 'admin role lookup failed');
         }
-        if (!authorized) {
-          req.log && req.log.warn({ dc_id: discordUser.id }, 'admin login denied: missing required role');
-          return res.status(403).type('html').send(renderErrorPage({
-            title: 'Access denied',
-            message: 'Your Discord account does not have permission to access the admin panel.',
-          }));
-        }
+      }
+      if (!authorized) {
+        req.log && req.log.warn({ dc_id: discordUser.id }, 'admin login denied');
+        return res.status(403).type('html').send(renderErrorPage({
+          title: 'Access denied',
+          message: 'Your Discord account does not have permission to access the admin panel.',
+        }));
       }
 
       const token = createAdminSession();
       req.log && req.log.info({ dc_id: discordUser.id }, 'admin session created after discord login');
-      return res.redirect(`/admin?token=${encodeURIComponent(token)}`);
+      return res.redirect(`/admin#token=${encodeURIComponent(token)}`);
     }
 
     // From this point on we own a pair_id and can propagate failures back

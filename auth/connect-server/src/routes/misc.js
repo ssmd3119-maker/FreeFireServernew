@@ -13,6 +13,9 @@ module.exports = function registerMiscRoutes(app) {
 
   // Forward /dialog/oauth to login-server where the OAuth page & pairing handler live
   app.get(['/dialog/oauth', '/v:version/dialog/oauth'], (req, res) => {
+    if (process.env.PUBLIC_WEB_URL) {
+      return res.redirect(process.env.PUBLIC_WEB_URL.replace(/\/+$/, '') + req.originalUrl);
+    }
     const host = req.hostname;
     const loginPort = process.env.AUTH_LOGIN_PUBLIC_PORT || process.env.AUTH_LOGIN_PORT || 25565;
     const targetUrl = `http://${host}:${loginPort}${req.originalUrl}`;

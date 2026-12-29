@@ -71,7 +71,22 @@ func (m *Match) sessionByAccount(accountID uint64) *session {
 	return nil
 }
 
-// teamSize counts a team's participants: roster humans plus the bot (which is on the enemy team).
+// botsOf counts a team's bots, all of them or only those alive.
+func (m *Match) botsOf(team byte, aliveOnly bool) int {
+	n := 0
+	for _, b := range m.bots {
+		if b.team == team && (!aliveOnly || m.lifeOf(b.entity) == lifeAlive) {
+			n++
+		}
+	}
+	if team == enemyTeamID && m.botEntity != 0 && (!aliveOnly || m.lifeOf(m.botEntity) == lifeAlive) {
+		n++
+	}
+	return n
+}
+
+// teamSize counts a team's participants. A team with humans is only as big as its humans: AI
+// team-mates do not revive or fight on, so they never keep a round open. A team of bots counts them all.
 func (m *Match) teamSize(team byte) int {
 	n := 0
 	for _, p := range m.players {
@@ -79,22 +94,26 @@ func (m *Match) teamSize(team byte) int {
 			n++
 		}
 	}
-	if team == enemyTeamID && m.botEntity != 0 {
-		n++
+	if n == 0 {
+		return m.botsOf(team, false)
 	}
 	return n
 }
 
-// teamAlive counts a team's ALIVE participants (roster humans + the bot).
+// teamAlive counts a team's ALIVE participants, by the same rule as teamSize.
 func (m *Match) teamAlive(team byte) int {
-	n := 0
+	n, humans := 0, 0
 	for _, p := range m.players {
-		if p.team == team && m.lifeOf(p.entityID) == lifeAlive {
+		if p.team != team {
+			continue
+		}
+		humans++
+		if m.lifeOf(p.entityID) == lifeAlive {
 			n++
 		}
 	}
-	if team == enemyTeamID && m.botEntity != 0 && m.lifeOf(m.botEntity) == lifeAlive {
-		n++
+	if humans == 0 {
+		return m.botsOf(team, true)
 	}
 	return n
 }

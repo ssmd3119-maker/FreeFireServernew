@@ -13,11 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/lib/pq"
 	"libmadoka/match-server/anticheat"
 	"libmadoka/match-server/bus"
 	"libmadoka/match-server/bus/pb"
 	"libmadoka/match-server/packet"
-	_ "github.com/lib/pq"
 )
 
 // secretHex is the stub match secret — must match the matchmaker's SussNtf.secret
@@ -43,6 +43,7 @@ var antiCheat *anticheat.Manager
 func main() {
 	addr := flag.String("addr", ":10100", "UDP listen address")
 	flag.Parse()
+	keepSight()
 	cfg = loadConfig()
 
 	// Connect the event bus if configured. A missing/unreachable Redis is non-fatal:
@@ -141,6 +142,7 @@ rudp_logging=detailed
 ========================================================`, time.Now().Format("2006-01-02 15:04:05"))
 
 	go guardMaintenance() // aggregate the dropped-packet log + prune the DoS-guard source table
+	go reapSessions()     // forget clients that have gone
 	startAdminKick()      // subscribe to session.revoke so admin/ban kicks eject a mid-match player
 
 	// One receive loop per socket. With SO_REUSEPORT the kernel load-balances datagrams across them, so a
@@ -214,6 +216,32 @@ func serve(conn *net.UDPConn, key []byte) {
 	}
 }
 
+// A client that has been silent this long has left its match already (disconnectTimeout + reconnectGrace).
+const sessionIdle = 3 * time.Minute
+
+// reapSessions forgets the connections of clients that are gone and stops their senders.
+func reapSessions() {
+	for now := range time.Tick(30 * time.Second) {
+		reapIdleSessions(now)
+	}
+}
+
+func reapIdleSessions(now time.Time) {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	for addr, s := range sessions {
+		if last := s.lastSeen.Load(); last != 0 && now.Sub(time.Unix(0, last)) > sessionIdle {
+			delete(sessions, addr)
+			s.out.stop()
+			for k, o := range helloKeys {
+				if o == s {
+					delete(helloKeys, k)
+				}
+			}
+		}
+	}
+}
+
 // kickAllAndExit sends every connected client a SendKick (so=3) packet and exits, so a
 // server restart drops clients to the lobby rather than leaving them reconnecting into
 // a stale match (which breaks HP/kill state).
@@ -227,6 +255,9 @@ func kickAllAndExit(reason string) {
 	sessionsMu.Unlock()
 	log.Printf("[mm-udp] shutdown (%s): kicked %d client(s) via SendKick (so=3)", reason, n)
 	time.Sleep(150 * time.Millisecond) // let the UDP kicks flush before the process dies
+	if eventBus != nil {
+		_ = eventBus.Close() // deliver queued match results
+	}
 	os.Exit(0)
 }
 
@@ -256,12 +287,15 @@ func (s *session) dispatch(p *packet.Packet) {
 		}
 	}()
 	s.lastSeen.Store(time.Now().UnixNano()) // heard from the client — feeds the disconnect sweep (sweepDisconnects)
-	if p.Cmd == packet.CmdAck { // the client ACKing one of OUR reliable sends -> stop retransmitting it
+	if p.Cmd == packet.CmdAck {             // the client ACKing one of OUR reliable sends -> stop retransmitting it
 		log.Printf("[ACK RAW] client=%v payload=%x", s.remote, p.Payload)
 		if seq, ackBits, ok := parseAck(p.Payload); ok {
 			s.out.onAck(seq, ackBits)
 		}
 		return
+	}
+	if p.SendOption == packet.SendReliable && int16(p.OrderID+1-uint16(s.clientOrder.Load())) > 0 {
+		s.clientOrder.Store(uint32(p.OrderID + 1))
 	}
 	if packet.IsReliable(p.Cmd, p.SendOption) {
 		s.ack(p.SeqID)

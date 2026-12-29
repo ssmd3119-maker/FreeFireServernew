@@ -241,12 +241,6 @@ function like(req, ctx) {
   return {};
 }
 
-function weaponRack(req, ctx) {
-  ctx.account.weapon_rack = Array.isArray(req.weapon_ids) ? req.weapon_ids.map(Number).slice(0, 64) : [];
-  ctx.savePlayer();
-  return {};
-}
-
 function lobbyDisplay(req, ctx) {
   ctx.account.lobby_display = {
     display_slot_type: W.n(req.display_slot_type),
@@ -276,7 +270,6 @@ module.exports = {
     { endpoint:'SendWorkshopLike', reqType:'CSSendWorkshopLikeReq', resType:'Empty', handler:like },
     { endpoint:'GetWorkshopMatchInfo', reqType:'CSGetWorkshopMatchInfoReq', resType:'CSGetWorkshopMatchInfoRes', handler:matchInfo },
     { endpoint:'GetWorkshopPersonalRecommendationInfo', reqType:null, resType:'CSGetWorkshopPersonalRecommendationInfoRes', handler:personalRecommendation },
-    { endpoint:'SetWeaponRack', reqType:'CSSetWeaponRackReq', resType:'Empty', handler:weaponRack },
     { endpoint:'SetLobbyDisplay', reqType:'CSSetLobbyDisplaySlotsReq', resType:'Empty', handler:lobbyDisplay }
   ]
 };

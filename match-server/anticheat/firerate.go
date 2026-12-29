@@ -32,19 +32,13 @@ func NewFireRateDetector() *FireRateDetector {
 
 // minShotIntervalMs returns the minimum theoretical milliseconds between consecutive shots for a weapon.
 func minShotIntervalMs(weaponID uint32) int64 {
-	switch weaponID {
-	case 11, 12: // Snipers (AWM, Kar98k): ~1.2s - 1.5s
-		return 800
-	case 9, 10: // Shotguns (M1887, SPAS12): ~0.35s - 0.6s
-		return 250
-	case 23: // M14 DMR: ~220ms
+	switch weaponClassOf(weaponID) {
+	case classSniper:
+		return 300
+	case classShotgun:
 		return 150
-	case 2, 3, 4, 5, 22: // ARs (AK, M4A1, SCAR): ~100ms - 130ms
-		return 65
-	case 6, 7, 21: // Fast SMGs (MP40, Vector): ~65ms - 75ms
-		return 45
 	default:
-		return 40 // Default universal safety floor
+		return 40 // automatic weapons, and the general safety floor
 	}
 }
 

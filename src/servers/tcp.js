@@ -4,6 +4,7 @@ const logger = require('../logger');
 const { createGateway } = require('../tcp/gateway');
 
 const server = createGateway();
+require('../tcp/dbevents').listen(config.postgres && config.postgres.url);
 server.listen(config.ports.tcp, () => {
   logger.info(`[tcp] gateway listening on port ${config.ports.tcp}`);
 });

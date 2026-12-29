@@ -170,6 +170,14 @@ func weaponClass(data uint32) (isWeapon, isPrimary bool) {
 	return true, ammo != 202
 }
 
+// holdWeapon puts a weapon into its loadout slot.
+func (s *session) holdWeapon(w csWeapon) {
+	if s.weapons == nil { // a BR player starts without a loadout
+		s.weapons = map[byte]csWeapon{}
+	}
+	s.weapons[w.slot] = w
+}
+
 // trackItem records an item the client now holds. clientUIDs is the source of truth for
 // the cmd 327 respawn clear AND for dropping ANY item (cmd 112) by unique — so consumables and
 // throwables, which occupy no weapon slot, are still droppable.
@@ -206,6 +214,12 @@ func (s *session) removeTrackedItem(unique uint32, out []outPkt) []outPkt {
 	} else {
 		for _, e := range s.equipment {
 			if e.Unique == unique {
+				switch e.Slot {
+				case message.SlotVest:
+					s.vestData, s.vestDur = 0, 0
+				case message.SlotHelmet:
+					s.helmetData, s.helmetDur = 0, 0
+				}
 				s.clearEquip(e.Slot)
 				break
 			}
@@ -371,16 +385,26 @@ func (s *session) handlePickup(p *packet.Packet) {
 	if !ok {
 		return
 	}
+	s.takeLoot(req.UniqueID)
+}
+
+// takeLoot moves one ground item into the loadout.
+func (s *session) takeLoot(unique uint32) {
 	pos := s.snapPlayerPos()
 	before := s.equipSnapshot()  // capture the slot map so we can tell remotes which slots changed
 	var pickEquips []attachEquip // maxed-attachment equips for a picked-up weapon (sent after flush)
 
-	box, it, ok := s.findLoot(req.UniqueID)
+	box, it, ok := s.findLoot(unique)
 	if !ok {
-		log.Printf("[mm-udp] cmd=111 pickup uid=%d not on ground — ignoring", req.UniqueID)
+		log.Printf("[mm-udp] cmd=111 pickup uid=%d not on ground — ignoring", unique)
 		return
 	}
 	var out []outPkt
+
+	if slot, isArmor := armorSlot[it.data]; isArmor {
+		s.takeArmor(box, it, slot, pos)
+		return
+	}
 
 	// The picked item leaves its container (in memory). Ground-removal packets are emitted
 	// after the inventory sync so the item only disappears once the loadout has it.
@@ -398,7 +422,7 @@ func (s *session) handlePickup(p *packet.Packet) {
 		}
 		// Install the picked weapon, REUSING its loot unique (no fresh nextUID) so the
 		// client keeps the UID it already knows.
-		s.weapons[slot] = csWeapon{slot: slot, data: it.data, unique: it.unique, ammo: weaponAmmo[it.data]}
+		s.holdWeapon(csWeapon{slot: slot, data: it.data, unique: it.unique, ammo: weaponAmmo[it.data]})
 		s.setEquip(slot, it.data, it.unique)
 		s.trackItem(it)
 		s.itemOnHand = it.unique
@@ -441,6 +465,16 @@ func (s *session) handlePickup(p *packet.Packet) {
 		}
 		inv := []message.InvItem{{Unique: it.unique, Data: it.data, Count: it.count, Runtime: it.runtime}}
 		s.trackItem(it)
+		// A gloo wall or a grenade goes into its own slot so its button appears.
+		slot, deployable := buildingSlot[it.data]
+		if it.data == grenadeData {
+			slot, deployable = message.SlotExplosive, true
+		}
+		if deployable {
+			if _, _, occupied := s.equipAt(slot); !occupied {
+				s.setEquip(slot, it.data, it.unique)
+			}
+		}
 		equip := append([]message.Equipment(nil), s.equipment...)
 		out = append(out, outPkt{packet.CmdSyncInventory,
 			message.SyncInventory(s.player.EntityID, inv, nil, equip, s.itemOnHand),
@@ -464,6 +498,25 @@ func (s *session) handlePickup(p *packet.Packet) {
 	s.flush(out)
 	s.broadcastEquipDiff(before)   // tell remotes the changed slot(s) so the picked-up weapon back-mounts (not just the held gun)
 	s.sendAttachEquips(pickEquips) // mount the picked weapon's maxed attachments (after the cmd 174 flush)
+	s.takeSupplies(box, it.data)
+}
+
+// takeSupplies gives a Battle Royale player the ammo and medkits lying with a gun it picks up. The
+// client refuses to ask for them while it thinks its backpack is full.
+func (s *session) takeSupplies(box *container, weapon uint32) {
+	ammo, isWeapon := weaponAmmo[weapon]
+	if !isWeapon || !s.match.isBR() {
+		return
+	}
+	var uids []uint32
+	for _, it := range box.items {
+		if it.data == ammo || it.data == medkitData {
+			uids = append(uids, it.unique)
+		}
+	}
+	for _, u := range uids {
+		s.takeLoot(u)
+	}
 }
 
 // handleDrop handles cmd 112 (RUDP_DROP_INVENTORY): the client drops ANY inventory item — a
@@ -487,6 +540,9 @@ func (s *session) handleDrop(p *packet.Packet) {
 		return
 	}
 	// A weapon carries its full magazine as runtime; every other item drops its tracked stack.
+	if slot, _, worn := s.equipSlotOf(req.Unique); worn && (slot == message.SlotVest || slot == message.SlotHelmet) {
+		it.runtime = s.slotRuntime(slot) // a dropped piece keeps the durability it has left
+	}
 	before := s.equipSnapshot() // capture the slot map so we can tell remotes which slot emptied
 	var out []outPkt
 	out = s.removeTrackedItem(req.Unique, out)

@@ -24,6 +24,7 @@ const {
   issueTokens,
   refreshAccessToken,
   validateRefreshToken,
+  validateAccessToken,
   nowSeconds,
   hashPassword,
   verifyPassword,
@@ -38,7 +39,7 @@ const GRANTED_SCOPES = 'user_friends%2Cemail%2Copenid%2Cpublic_profile%2Cbasic_i
 const DATA_ACCESS_OFFSET_SECONDS = 5_183_716;
 
 function generateOtpCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 function decryptPayload(rawPayload, sessionKey) {
@@ -168,8 +169,8 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
       return res.status(400).json(sessionKey ? encryptResponse(errResp, sessionKey) : errResp);
     }
 
-    if (!password || password.length < 4) {
-      const errResp = { success: false, message: 'Invalid password (minimum 4 characters).' };
+    if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
+      const errResp = { success: false, message: 'Invalid password (minimum 8 characters).' };
       return res.status(400).json(sessionKey ? encryptResponse(errResp, sessionKey) : errResp);
     }
 
@@ -184,8 +185,9 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
       return res.status(400).json(sessionKey ? encryptResponse(errResp, sessionKey) : errResp);
     }
 
-    // Verify OTP if OTP verification was triggered for this email
-    if (otp || await otpCodes.has(email, 'otp')) {
+    // Email ownership check. Mandatory whenever the server can send email;
+    // skipped only when no email provider is configured.
+    if (config.EMAIL_ENABLED) {
       const entry = await otpCodes.get(email, 'otp');
       if (!entry) {
         const errResp = { success: false, message: 'Verification code has expired. Please request a new code.' };
@@ -240,6 +242,7 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
     // touching accounts. Because withUidRetry re-throws any non-duplicate error,
     // we validate the key result inside the retry and bail with a flag.
     let invalidKey = false;
+    let keyConsumed = false;
     let created = null;
     try {
       created = await withUidRetry(async () => {
@@ -279,11 +282,13 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
           created_at: nowIso,
         };
 
-        // Consume the single-use key. If it is missing or already used, abort.
-        const consumed = await keys.consume(key, openId);
-        if (!consumed) {
-          invalidKey = true;
-          return null;
+        // Consume the single-use key once; a uid-race retry must not need a second key.
+        if (!keyConsumed) {
+          keyConsumed = !!(await keys.consume(key, openId));
+          if (!keyConsumed) {
+            invalidKey = true;
+            return null;
+          }
         }
 
         await guests.insertUser(guestDoc);
@@ -291,11 +296,12 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
         return { uid, openId };
       });
     } catch (err) {
+      if (keyConsumed) await keys.release(key).catch(() => {});
       // Log the full error so we can diagnose the "Registration error".
       req.log && req.log.error({ err, username, email }, 'registration failed');
       const errResp = {
         success: false,
-        message: (err && err.message) || 'Registration failed. Please try again.',
+        message: 'Registration failed. Please try again.',
       };
       return res.status(500).json(sessionKey ? encryptResponse(errResp, sessionKey) : errResp);
     }
@@ -356,33 +362,22 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
   app.post('/api/register', rateLimit, handleRegister);
   app.post('/api/auth/register', rateLimit, handleRegister);
 
-  // 4. Renew Key: /api/account/renew
-  app.post('/api/account/renew', rateLimit, asyncHandler(async (req, res) => {
-    const sessionId = req.get('X-Session-ID');
-    const session = sessionId ? await sessions.get(sessionId) : null;
-    const sessionKey = session ? session.key : null;
+  // 4-5. Not implemented. These used to answer "success" without doing anything.
+  app.post('/api/account/renew', rateLimit, (req, res) => {
+    res.status(501).json({ success: false, message: 'Key renewal is not available. Get a new key instead.' });
+  });
+  app.post('/api/account/reset_password', rateLimit, (req, res) => {
+    res.status(410).json({ success: false, message: 'Use /api/auth/forgot-password and /api/auth/reset-password.' });
+  });
 
-    const payload = req.body && req.body.payload
-      ? decryptPayload(req.body.payload, sessionKey)
-      : req.body || {};
-
-    const resp = { success: true, message: 'Key renewed successfully!' };
-    return res.status(200).json(sessionKey ? encryptResponse(resp, sessionKey) : resp);
-  }));
-
-  // 5. Reset Password: /api/account/reset_password
-  app.post('/api/account/reset_password', rateLimit, asyncHandler(async (req, res) => {
-    const sessionId = req.get('X-Session-ID');
-    const session = sessionId ? await sessions.get(sessionId) : null;
-    const sessionKey = session ? session.key : null;
-
-    const payload = req.body && req.body.payload
-      ? decryptPayload(req.body.payload, sessionKey)
-      : req.body || {};
-
-    const resp = { success: true, message: 'Password changed successfully!' };
-    return res.status(200).json(sessionKey ? encryptResponse(resp, sessionKey) : resp);
-  }));
+  // What this deployment supports, so pages can hide what is not configured.
+  app.get('/api/public-config', (req, res) => {
+    res.set('Cache-Control', 'no-store').json({
+      discord: config.DISCORD_ENABLED,
+      email: config.EMAIL_ENABLED,
+      shopTestMode: config.SHOP_TEST_MODE,
+    });
+  });
 
   // 6. Generic Secure Process: /api/secure/process
   app.post('/api/secure/process', rateLimit, asyncHandler(async (req, res) => {
@@ -421,7 +416,7 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
 
     // Look up by email first, then fall back to the game handle (dc_handle).
     let guest = await guests.findByEmail(loginId);
-    if (!guest) guest = await guests.findByDcId(loginId);
+    if (!guest) guest = await guests.findByUsername(loginId);
 
     // Check account lockout status
     if (guest && guest.locked_until && new Date(guest.locked_until) > new Date()) {
@@ -470,6 +465,16 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
 
     if (guest.platform !== 3 && guests.updatePlatform) {
       await guests.updatePlatform(guest.open_id, 3);
+    }
+
+    // Web pages ask for JSON. Reuse a live token so signing in on the website
+    // does not disconnect the same player's game session.
+    if (!pair_id && req.path.startsWith('/api/') && req.accepts(['html', 'json']) === 'json') {
+      const t = nowSeconds();
+      const live = guest.access_token && guest.access_expiry > t + 3600;
+      const access = live ? guest.access_token : (await issueTokens(guests, guest.open_id, { ip: req.ip, now: t })).access_token;
+      auditLog.login(req, { openId: guest.open_id, uid: guest.uid, method: 'web' });
+      return res.status(200).json({ success: true, access_token: access, uid: guest.uid, username: guest.dc_handle });
     }
 
     const now = nowSeconds();
@@ -769,6 +774,10 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
       }
     }
 
+    if (!config.EMAIL_ENABLED) {
+      return res.status(200).json({ success: true, otpRequired: false, message: 'Email verification is off on this server.' });
+    }
+
     const code = generateOtpCode();
     await otpCodes.set(email, 'otp', code);
 
@@ -809,8 +818,7 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
       return res.status(400).json({ success: false, message: 'Invalid verification code.' });
     }
 
-    // Code verified successfully — consume so it cannot be reused
-    await otpCodes.consume(email, 'otp');
+    // Not consumed here: /api/auth/register re-checks the same code and consumes it.
     return res.status(200).json({ success: true, verified: true, message: 'Email verified successfully.' });
   }));
 
@@ -820,6 +828,10 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
 
     if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
       return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+    }
+
+    if (!config.EMAIL_ENABLED) {
+      return res.status(503).json({ success: false, message: 'This server cannot send email yet. Ask an administrator to reset your password.' });
     }
 
     const user = await guests.findByEmail(email);
@@ -850,8 +862,8 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
     const code = (req.body && req.body.code ? String(req.body.code) : '').trim();
     const newPassword = (req.body && req.body.newPassword ? String(req.body.newPassword) : '');
 
-    if (!email || !code || !newPassword || newPassword.length < 4) {
-      return res.status(400).json({ success: false, message: 'All fields are required (password minimum 4 characters).' });
+    if (!email || !code || !newPassword || newPassword.length < 8 || newPassword.length > 200) {
+      return res.status(400).json({ success: false, message: 'All fields are required (password minimum 8 characters).' });
     }
 
     const entry = await otpCodes.get(email, 'reset');
@@ -874,7 +886,10 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
     }
 
     const newHash = hashPassword(newPassword);
-    await guests.updatePassword(user.open_id, newHash);
+    await guests.setPasswordHash(user.open_id, newHash);
+    // Sign out every existing session and lift any lockout.
+    await guests.clearTokens(user.open_id);
+    if (guests.resetFailedLogins) await guests.resetFailedLogins(user.open_id);
     await otpCodes.consume(email, 'reset');
 
     // Audit: password reset event
@@ -932,8 +947,8 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
     blockMs: 2 * 60_000,
   });
 
-  app.post('/api/redeem', redeemRateLimit, asyncHandler(async (req, res) => {
-    const { code, open_id, access_token } = req.body || {};
+  app.post(['/api/redeem', '/api/rewards/redeem'], redeemRateLimit, asyncHandler(async (req, res) => {
+    const { code, access_token } = req.body || {};
     const bearer = (req.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
     const token = access_token || bearer;
 
@@ -941,16 +956,12 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
       return res.status(400).json({ success: false, message: 'Redeem code is required.' });
     }
 
-    if (!token && !open_id) {
-      return res.status(401).json({ success: false, message: 'Authentication required to redeem code.' });
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Sign in to redeem a code.' });
     }
 
-    let user = null;
-    if (token) {
-      user = await guests.findByAccessToken(token);
-    } else if (open_id) {
-      user = await guests.findByOpenId(open_id);
-    }
+    const session = await validateAccessToken(guests, token);
+    const user = session.ok ? session.user : null;
 
     if (!user) {
       return res.status(401).json({ success: false, message: 'Invalid player session or token.' });
@@ -994,21 +1005,16 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
   }));
 
   // ── Redeem History: /api/redeem/history ───────────────────────────────────
-  app.get('/api/redeem/history', asyncHandler(async (req, res) => {
+  app.get(['/api/redeem/history', '/api/rewards/history'], asyncHandler(async (req, res) => {
     const bearer = (req.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
-    const token = req.query.access_token || bearer;
-    const openId = req.query.open_id;
+    const token = bearer;
 
-    if (!token && !openId) {
+    if (!token) {
       return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
 
-    let user = null;
-    if (token) {
-      user = await guests.findByAccessToken(token);
-    } else if (openId) {
-      user = await guests.findByOpenId(openId);
-    }
+    const session = await validateAccessToken(guests, token);
+    const user = session.ok ? session.user : null;
 
     if (!user) {
       return res.status(401).json({ success: false, message: 'Invalid session.' });
@@ -1018,12 +1024,5 @@ module.exports = function registerApiRoutes(app, { guests, accounts, keys, pairi
     return res.status(200).json({ success: true, history });
   }));
 
-  // Aliases for /api/rewards/*
-  app.post('/api/rewards/redeem', redeemRateLimit, asyncHandler(async (req, res, next) => {
-    return app._router.handle({ ...req, url: '/api/redeem' }, res, next);
-  }));
-  app.get('/api/rewards/history', asyncHandler(async (req, res, next) => {
-    return app._router.handle({ ...req, url: '/api/redeem/history' }, res, next);
-  }));
 };
 

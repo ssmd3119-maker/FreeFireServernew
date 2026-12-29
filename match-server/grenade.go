@@ -1,6 +1,10 @@
 package main
 
-import "libmadoka/match-server/packet"
+import (
+	"log"
+
+	"libmadoka/match-server/packet"
+)
 
 // Grenade / throwable sync. A throwable is a replication-entity projectile (LevelProjectile): the
 // thrower's client reports discrete events and every OTHER client spawns + simulates the grenade
@@ -14,5 +18,7 @@ import "libmadoka/match-server/packet"
 // remotes see the thrower's grenade arc, explode, and wind up. The thrower is not echoed (its own
 // client already simulates the grenade locally).
 func (s *session) handleProjectileRelay(p *packet.Packet) {
+	// The bytes of a real throw are wanted to build other explosions (a bombing zone).
+	log.Printf("[mm-udp] cmd=%d grenade payload=%x", p.Cmd, p.Payload)
 	s.match.broadcastToOthers(s, p.Cmd, p.Payload)
 }

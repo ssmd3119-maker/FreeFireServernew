@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"log"
+	"time"
 
 	"libmadoka/match-server/anticheat"
 	"libmadoka/match-server/message"
@@ -21,6 +22,7 @@ func (m *Match) initHP() {
 	m.knock = map[uint32]*knockState{}
 	m.kills = map[uint32]uint16{}
 	m.deaths = map[uint32]uint16{}
+	m.diedAt = map[uint32]time.Time{}
 	m.damage = map[uint32]uint32{}
 	m.rescues = map[uint32]*rescueState{}
 	for _, p := range m.players {
@@ -43,6 +45,41 @@ func (m *Match) entityHP(entity uint32) uint16 {
 	return m.settings.maxHP
 }
 
+// lateHitGrace is how long after its owner's death a shot or a grenade can still hit.
+const lateHitGrace = 4 * time.Second
+
+// entityPos is where a human or bot currently is.
+func (m *Match) entityPos(entity uint32) (message.Vec3, bool) {
+	if p := m.sessionByEntity(entity); p != nil {
+		return p.playerPos, true
+	}
+	for _, b := range m.bots {
+		if b.entity == entity {
+			return b.pos, true
+		}
+	}
+	if m.botEntity != 0 && m.botEntity == entity {
+		return m.bot.SpawnPos, true
+	}
+	return message.Vec3{}, false
+}
+
+// flushHP sends the new HP of everybody at once after a hit, so a shot shows its effect immediately and
+// not on the next 300 ms stream. Hits that arrive together share one update.
+func (m *Match) flushHP(now time.Time) {
+	if !m.hpDirty || now.Sub(m.lastHPPush) < hpPushEvery || m.s == nil {
+		return
+	}
+	m.hpDirty, m.lastHPPush = false, now
+	if m.training {
+		m.sendTrainingPRI()
+		return
+	}
+	m.s.sendVar(packet.CmdPRISync, m.priPayload(), 1)
+}
+
+const hpPushEvery = 40 * time.Millisecond
+
 // handleTakeDamage handles cmd 106 (RUDP_TAKE_DAMAGE): the shooter's client reports a
 // hit. The (large) hit report leads with [victim u32][damage u16][.. attacker u32 @10]
 // — the rest is hit context (position, weapon, hit part) we don't need. The damage is
@@ -64,27 +101,21 @@ func (s *session) handleTakeDamage(p *packet.Packet) {
 	attacker := binary.LittleEndian.Uint32(p.Payload[10:])
 
 	// Anti-Cheat Combat & Damage Validation
-	if antiCheat != nil && s.player.AccountID != 0 {
-		var victimPos anticheat.Vec3
-		isVictimAlive := true
-		if s.match != nil {
-			isVictimAlive = (s.match.lifeOf(victim) != lifeDead)
-			// Find victim position if human
-			for _, pl := range s.match.players {
-				if pl.entityID == victim {
-					victimPos = anticheat.Vec3{X: pl.playerPos.X, Y: pl.playerPos.Y, Z: pl.playerPos.Z}
-					break
-				}
-			}
-		}
-		isAttackerAlive := (s.match == nil || s.match.lifeOf(s.entityID) != lifeDead)
+	if antiCheat != nil && s.player.AccountID != 0 && s.match != nil {
 		attackerPos := anticheat.Vec3{X: s.playerPos.X, Y: s.playerPos.Y, Z: s.playerPos.Z}
+		victimPos := attackerPos // an unknown target has no distance to check
+		if at, ok := s.match.entityPos(victim); ok {
+			victimPos = anticheat.Vec3{X: at.X, Y: at.Y, Z: at.Z}
+		}
+		isVictimAlive := s.match.lifeOf(victim) != lifeDead
+		// A bullet or grenade that was already flying when the shooter died still counts.
+		isAttackerAlive := s.match.lifeOf(s.entityID) != lifeDead || time.Since(s.match.diedAt[s.entityID]) < lateHitGrace
 		dmg = antiCheat.ProcessDamageEvent(
 			s.player.AccountID,
 			uint64(victim),
 			attackerPos,
 			victimPos,
-			s.heldWeaponData(),
+			s.weaponForChecks(),
 			dmg,
 			bodyPart,
 			isAttackerAlive,
@@ -95,6 +126,9 @@ func (s *session) handleTakeDamage(p *packet.Packet) {
 		}
 	}
 
+	if s.match != nil && attacker == s.entityID && s.isWeaponUID(s.itemOnHand) && !s.isGloo(s.itemOnHand) {
+		s.match.sightHit(s, victim, time.Now())
+	}
 	s.match.applyDamage(victim, attacker, dmg, bodyPart)
 }
 
@@ -159,6 +193,15 @@ func (s *session) bestWeaponUID() uint32 {
 		}
 	}
 	return 0
+}
+
+// weaponForChecks is the held weapon for the anti-cheat: a grenade or a gloo wall in hand is "unknown",
+// not fists, or every grenade hit would look like a 30 m punch.
+func (s *session) weaponForChecks() uint32 {
+	if d := s.heldWeaponData(); d != 0 || s.itemOnHand == 0 {
+		return d
+	}
+	return anticheat.WeaponUnknown
 }
 
 // heldWeaponData returns the DataID of the item the local player currently holds (the

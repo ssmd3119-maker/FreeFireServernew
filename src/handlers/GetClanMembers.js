@@ -1,7 +1,7 @@
 'use strict';
 
 const { getRepo } = require('../db/repo');
-const { requireAccount, accountToBasic } = require('./_shared');
+const { requireAccount, accountToBasic, rankFields } = require('./_shared');
 
 function num(v, d = 0) {
   const n = Number(v);
@@ -100,8 +100,7 @@ async function handler(req, ctx) {
       basic.championship_team_name = String(state.championship_team_name ?? '');
       basic.championship_team_member_num = num(state.championship_team_member_num);
       basic.championship_team_id = num(state.championship_team_id);
-      basic.cs_rank = num(state.cs_rank ?? state.cs_ranking?.rank);
-      basic.cs_ranking_points = num(state.cs_ranking_points ?? state.cs_ranking?.points);
+      Object.assign(basic, rankFields(state));
       basic.weapon_skin_shows = Array.isArray(state.weapon_skin_shows)
         ? state.weapon_skin_shows.map(Number).filter(Number.isFinite)
         : (Array.isArray(state.selected_items?.shows)
@@ -109,9 +108,6 @@ async function handler(req, ctx) {
           : []);
       basic.pin_id = num(state.pin_id);
       basic.is_cs_ranking_ban = !!state.is_cs_ranking_ban;
-      basic.max_rank = num(state.max_rank);
-      basic.cs_max_rank = num(state.cs_max_rank);
-      basic.max_ranking_points = num(state.max_ranking_points);
       basic.game_bag_show = num(state.game_bag_show ?? state.selected_items?.game_bag_show);
       basic.peak_rank_pos = num(state.peak_rank_pos);
       basic.cs_peak_rank_pos = num(state.cs_peak_rank_pos);

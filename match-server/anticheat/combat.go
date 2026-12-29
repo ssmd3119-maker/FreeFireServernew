@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// maxReportedDamage is the largest single hit accepted from a client.
+const maxReportedDamage = 2000
+
 // CombatDetector validates hit events, damage magnitudes, weapon ranges, and life states.
 type CombatDetector struct{}
 
@@ -39,17 +42,13 @@ func (d *CombatDetector) ValidateHit(attackerID, victimID uint64, attackerPos, v
 
 	// Max range check per weapon class
 	maxAllowedDistance := 500.0 // Default maximum world combat distance
-	switch weaponID {
-	case 0, 1: // Fists / Melee
-		maxAllowedDistance = 6.0
-	case 8, 9, 10: // Shotguns / Pistols (Short range)
+	switch weaponClassOf(weaponID) {
+	case classMelee:
+		maxAllowedDistance = 12.0 // 2.5 m reach, plus what both players run during the round trip
+	case classShotgun:
 		maxAllowedDistance = 120.0
-	case 6, 7, 20, 21: // SMGs
-		maxAllowedDistance = 180.0
-	case 2, 3, 4, 5, 22, 23: // ARs / DMRs
-		maxAllowedDistance = 350.0
-	case 11, 12: // Snipers (AWM, Kar98k)
-		maxAllowedDistance = 600.0
+	case classSniper:
+		maxAllowedDistance = 800.0
 	}
 
 	if dist > maxAllowedDistance {
@@ -70,14 +69,13 @@ func (d *CombatDetector) ValidateHit(attackerID, victimID uint64, attackerPos, v
 	}
 
 	// 3. Impossible damage value validation
-	// Maximum single shot damage in Free Fire (AWM Headshot) is ~300-330 HP.
-	// Reported damage above 450 is impossible.
-	if reportedDamage > 450 {
+	// The client reports the damage before the victim's HP limits it: normal headshots arrive as 1100.
+	if reportedDamage > maxReportedDamage {
 		return &DetectionSignal{
 			Type:       CheatCombatInvalid,
 			Score:      90.0,
 			Confidence: 0.99,
-			Reason:     fmt.Sprintf("Impossible single-hit damage magnitude: %d HP (max possible: 450 HP)", reportedDamage),
+			Reason:     fmt.Sprintf("Impossible single-hit damage magnitude: %d HP (max possible: %d HP)", reportedDamage, maxReportedDamage),
 			Evidence: map[string]interface{}{
 				"reported_dmg": reportedDamage,
 				"weapon_id":    weaponID,

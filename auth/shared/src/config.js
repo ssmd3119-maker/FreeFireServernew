@@ -51,6 +51,18 @@ function readBool(name, fallback) {
   return raw.toLowerCase() === 'true' || raw === '1';
 }
 
+// TRUST_PROXY accepts true/false or an Express trust-proxy value such as
+// "loopback". Prefer "loopback" behind cloudflared/nginx on the same machine:
+// `true` trusts the left-most X-Forwarded-For entry, which the client controls,
+// so per-IP rate limits could be bypassed by sending a fake header.
+function readTrustProxy() {
+  const raw = (process.env.TRUST_PROXY || '').trim();
+  if (raw === '') return false;
+  if (/^(true|1)$/i.test(raw)) return true;
+  if (/^(false|0)$/i.test(raw)) return false;
+  return raw;
+}
+
 for (const name of REQUIRED) {
   if (!process.env[name] || process.env[name].trim() === '') {
     fatal(`required environment variable is missing: ${name}`);
@@ -72,7 +84,9 @@ try {
 const config = Object.freeze({
   NODE_ENV: process.env.NODE_ENV || 'development',
   LOG_LEVEL: process.env.LOG_LEVEL || 'info',
-  TRUST_PROXY: readBool('TRUST_PROXY', false),
+  TRUST_PROXY: readTrustProxy(),
+  // Interface the HTTP servers bind to (undefined = all interfaces).
+  HTTP_BIND_HOST: process.env.HTTP_BIND_HOST || undefined,
 
   CONNECT_PORT: readNumber('CONNECT_PORT', 5000),
   LOGIN_PORT: readNumber('AUTH_LOGIN_PORT', 25565),
@@ -102,10 +116,19 @@ const config = Object.freeze({
 
   // --- admin panel (Discord role gate) -----------------------------------
   // Only Discord users holding ADMIN_DISCORD_ROLE_ID inside
-  // ADMIN_DISCORD_GUILD_ID may sign in to /admin. Empty role => the gate is
-  // OFF and any verified Discord user can reach the panel.
+  // ADMIN_DISCORD_GUILD_ID may sign in to /admin. Empty role or guild => Discord
+  // admin sign-in is DISABLED (use ADMIN_PASSWORD instead).
   ADMIN_DISCORD_GUILD_ID: process.env.ADMIN_DISCORD_GUILD_ID || '',
   ADMIN_DISCORD_ROLE_ID: process.env.ADMIN_DISCORD_ROLE_ID || '',
+  // Password for /admin/api/login. No default: empty disables password sign-in.
+  ADMIN_PASSWORD: (process.env.ADMIN_PASSWORD || '').trim(),
+
+  // Public origin of the web portal, used for redirects behind a tunnel/proxy.
+  PUBLIC_WEB_URL: (process.env.PUBLIC_WEB_URL || '').replace(/\/+$/, ''),
+  DISCORD_ENABLED: !/^(not-configured)?$/.test((process.env.DISCORD_CLIENT_ID || '').trim()),
+  EMAIL_ENABLED: !!(process.env.RESEND_API_KEY || '').trim(),
+  // Lets shop orders complete WITHOUT a real payment. Local testing only.
+  SHOP_TEST_MODE: readBool('SHOP_TEST_MODE', false),
 
   OAUTH_STATE_SECRET: process.env.OAUTH_STATE_SECRET,
 
@@ -120,18 +143,9 @@ const config = Object.freeze({
   // Minimum duration (seconds) required before verifying the completion of the blog/shortener
   KEYS_MIN_VERIFY_SECONDS: readNumber('KEYS_MIN_VERIFY_SECONDS', 15),
 
-  // Public domains & branding URLs
-  BASE_DOMAIN: process.env.BASE_DOMAIN || 'zyron.site',
-  AUTH_DOMAIN: process.env.AUTH_DOMAIN || `auth.${process.env.BASE_DOMAIN || 'zyron.site'}`,
-  HUB_DOMAIN: process.env.HUB_DOMAIN || `hub.${process.env.BASE_DOMAIN || 'zyron.site'}`,
-  DOWNLOAD_DOMAIN: process.env.DOWNLOAD_DOMAIN || `download.${process.env.BASE_DOMAIN || 'zyron.site'}`,
-  CDN_DOMAIN: process.env.CDN_DOMAIN || `cdn.${process.env.BASE_DOMAIN || 'zyron.site'}`,
-  PUBLIC_CDN_URL: (process.env.PUBLIC_CDN_URL || `https://${process.env.CDN_DOMAIN || `cdn.${process.env.BASE_DOMAIN || 'zyron.site'}`}`).replace(/\/+$/, ''),
-
   // Email service (Resend)
   RESEND_API_KEY: process.env.RESEND_API_KEY || '',
-  EMAIL_FROM: process.env.EMAIL_FROM || `PROJECT KYZE <noreply@${process.env.BASE_DOMAIN || 'zyron.site'}>`,
-  SUPPORT_EMAIL: process.env.SUPPORT_EMAIL || `support@${process.env.BASE_DOMAIN || 'zyron.site'}`,
+  EMAIL_FROM: process.env.EMAIL_FROM || 'PROJECT KYZE <noreply@zyron.site>',
 
   // Discord Webhooks for alerts & security audit notifications
   DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL || '',

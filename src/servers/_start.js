@@ -11,8 +11,11 @@ function startServer(app, port, name) {
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
 
-  server.listen(port, () => {
-    logger.info(`[${name}] listening on port ${port}`);
+  // HTTP_BIND_HOST=127.0.0.1 keeps the HTTP tier off the public interface when a
+  // tunnel / reverse proxy on this machine is the only intended entry point.
+  const host = process.env.HTTP_BIND_HOST || undefined;
+  server.listen(port, host, () => {
+    logger.info(`[${name}] listening on ${host || '*'}:${port}`);
   });
 
   function shutdown(signal) {

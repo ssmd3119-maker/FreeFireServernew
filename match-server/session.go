@@ -31,7 +31,10 @@ type session struct {
 	conn   *net.UDPConn
 	remote *net.UDPAddr
 	key    []byte
-	out    *Writer // this connection's outbound path — owns seq/order + every send (see writer.go)
+
+	helloKey    string        // names this connection when the client reconnects (cmd 5)
+	clientOrder atomic.Uint32 // next data order id expected from the client
+	out         *Writer       // this connection's outbound path — owns seq/order + every send (see writer.go)
 
 	joined      bool
 	syncStarted bool        // match loop already running (guard); once true, dispatch routes handlers to the mailbox
@@ -92,20 +95,38 @@ type session struct {
 
 	trainingWeaponChosen bool // player explicitly selected a weapon from the Training rack
 
-	// brLanded is true once this player's cmd-1001 position reports a ground-level Y after the
-	// BR plane jump: the client flew the plane path, jumped, parachuted, and touched down — so the
-	// server must NOT force-land them again.
-	brLanded bool
-
-	// brWasAirborne is true once this player's cmd-1001 position reported a high Y (>50m) during
-	// the BR plane/skydive window — i.e. the client actually boarded the airplane and is flying
-	// or free-falling. It gates brLanded so a pawn that merely spawns low (Y≈0) is NOT mistaken
-	// for a completed landing on its first position report (which looked like "dropped straight
-	// to the ground"). It is also the key diagnostic for whether the client ever gets airborne.
-	brWasAirborne bool
+	// BR opening state (brflight.go), driven by the physics state this client reports in cmd 1001.
+	brPhys        byte // last reported physics state (physUnknown before the first report)
+	brScene       bool // the client has re-joined from the battle scene
+	brSceneAt     time.Time
+	brReady       bool         // ... and is seated in the airplane (or will not board it)
+	brJoinAt      time.Time    // when to seat this client: its battle scene needs a moment first
+	brOutSince    time.Time    // reported being outside the airplane before the jump zone since
+	brWasAirborne bool         // has been skydiving or parachuting
+	brSeated      bool         // stayed in the airplane long enough to call it a success
+	brCarried     bool         // flown along the route by the server
+	brCarryLog    time.Time    // last logged report of a carried client
+	brDropped     bool         // the server already pushed this player out of the airplane once
+	brDropAt      time.Time    // ... and when
+	brGroundSince time.Time    // standing on the ground since, without ever having flown
+	brLanded      bool         // touched down
+	sightPos      message.Vec3 // last position on foot, see sight.go
+	sightOK       bool
+	brLandedAt    time.Time
 
 	// Fall damage tracking & Zipline state
 	highestFallY float64
+	lastRelay    time.Time // last movement relayed to the others, and its seq
+	lastRelaySeq uint32
+	medkitsUsed  int // this match, for the Elite Pass missions
+	gloosPlaced  int
+	shotgunKills int
+	revives      int
+	walked       float64      // metres on foot in Battle Royale, see missionstats.go
+	walkPos      message.Vec3 // where the walk was last counted
+	walkOK       bool
+	falling      bool
+	faithUntil   time.Time // a Leap of Faith is in the air: no fall damage
 	onZipline    bool
 
 	// moveBody is this player's latest cmd-1001 state body (upstream [4:41] — pos+dirs+velocity+

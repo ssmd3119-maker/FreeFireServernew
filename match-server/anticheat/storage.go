@@ -235,20 +235,11 @@ func (s *PostgresStorage) ExecutePermanentBan(ctx context.Context, ban *BanRecor
 		return fmt.Errorf("insert account_bans: %w", err)
 	}
 
-	// 2. Update auth.accounts if table exists
-	_, _ = tx.ExecContext(ctx, `UPDATE auth.accounts SET banned = TRUE, ban_reason = $1 WHERE uid = $2;`, ban.Reason, ban.AccountID)
-
-	// 3. Update auth.guests if table exists
-	_, _ = tx.ExecContext(ctx, `UPDATE auth.guests SET renovation = TRUE, renovated_at = now() WHERE uid = $1;`, ban.AccountID)
-
-	// 4. Update public.accounts if table exists
-	_, _ = tx.ExecContext(ctx, `UPDATE public.accounts SET banned = 1 WHERE account_id = $1;`, ban.AccountID)
-
-	// 5. Insert audit log action
+	// 2. Insert audit log action
 	_, _ = tx.ExecContext(ctx, `INSERT INTO anti_cheat_actions (account_id, action, reason, created_at) VALUES ($1, 'PERMANENT_BAN', $2, $3);`,
 		ban.AccountID, ban.Reason, ban.CreatedAt)
 
-	// 6. Save evidence if present
+	// 3. Save evidence if present
 	if ev != nil {
 		telemetryJSON, _ := json.Marshal(ev.TelemetrySnapshot)
 		signalsJSON, _ := json.Marshal(ev.Signals)
@@ -273,6 +264,12 @@ func (s *PostgresStorage) ExecutePermanentBan(ctx context.Context, ban *BanRecor
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit ban tx: %w", err)
 	}
+
+	// Best-effort sync to optional moderation tables OUTSIDE the transaction so a
+	// missing table/column cannot abort account_bans persistence (PG 25P02).
+	_, _ = s.db.ExecContext(ctx, `UPDATE auth.accounts SET banned = TRUE, ban_reason = $1 WHERE uid = $2;`, ban.Reason, ban.AccountID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE auth.guests SET renovation = TRUE, renovated_at = now() WHERE uid = $1;`, ban.AccountID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE public.accounts SET banned = 1 WHERE account_id = $1;`, ban.AccountID)
 	return nil
 }
 
@@ -298,20 +295,19 @@ func (s *PostgresStorage) UnbanAccount(ctx context.Context, accountID uint64, un
 		return fmt.Errorf("no ban record found for account %d", accountID)
 	}
 
-	// 2. Update auth.accounts
-	_, _ = tx.ExecContext(ctx, `UPDATE auth.accounts SET banned = FALSE, ban_reason = NULL WHERE uid = $1;`, accountID)
-
-	// 3. Update auth.guests
-	_, _ = tx.ExecContext(ctx, `UPDATE auth.guests SET renovation = FALSE WHERE uid = $1;`, accountID)
-
-	// 4. Update public.accounts
-	_, _ = tx.ExecContext(ctx, `UPDATE public.accounts SET banned = 0 WHERE account_id = $1;`, accountID)
-
-	// 5. Record action
+	// 2. Record action
 	_, _ = tx.ExecContext(ctx, `INSERT INTO anti_cheat_actions (account_id, action, reason, created_at) VALUES ($1, 'UNBAN', $2, $3);`,
 		accountID, fmt.Sprintf("Unbanned by %s: %s", unbannedBy, reason), now)
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit unban tx: %w", err)
+	}
+
+	// Best-effort sync to optional tables outside tx (prevents PG 25P02 abort).
+	_, _ = s.db.ExecContext(ctx, `UPDATE auth.accounts SET banned = FALSE, ban_reason = NULL WHERE uid = $1;`, accountID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE auth.guests SET renovation = FALSE WHERE uid = $1;`, accountID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE public.accounts SET banned = 0 WHERE account_id = $1;`, accountID)
+	return nil
 }
 
 // GetRecentDetections queries recent detection signals.

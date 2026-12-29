@@ -2,6 +2,7 @@
 
 const { requireAccount } = require('./_shared');
 const { getRepo } = require('../db/repo');
+const { playerChanged } = require('../bus/instance');
 
 async function handler(req, ctx) {
   const account = requireAccount(ctx);
@@ -21,6 +22,7 @@ async function handler(req, ctx) {
   if (Number(clan.owner_id) === removeeId) return {};
 
   await getRepo().removeClanMember(clanId, removeeId);
+  playerChanged(removeeId);
   ctx.logger.info(`[RemoveClanMember] clan=${clanId} captain=${account.uid} removed=${removeeId}`);
   return {};
 }

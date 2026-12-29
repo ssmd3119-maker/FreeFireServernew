@@ -74,11 +74,9 @@ func (d *MovementDetector) CheckMovement(playerID uint64, state *MovementState, 
 		}
 	}
 
-	// Calculate horizontal and 3D velocity
+	// Calculate horizontal velocity
 	dist2D := math.Sqrt(state.LastPos.Distance2D(currentPos))
-	dist3D := math.Sqrt(state.LastPos.Distance(currentPos))
 	speed2D := dist2D / dt
-	speed3D := dist3D / dt
 
 	// Update rolling speeds
 	state.RollingSpeeds = append(state.RollingSpeeds, speed2D)
@@ -177,21 +175,6 @@ func (d *MovementDetector) CheckMovement(playerID uint64, state *MovementState, 
 	} else {
 		// Decay sustained timer
 		state.SustainedSpeedSec = math.Max(0, state.SustainedSpeedSec-(dt*2.0))
-	}
-
-	// 4. Abnormal vertical / Fly hack check (moving horizontally high in the air without parachute/zipline)
-	if currentPos.Y > 45.0 && speed3D > 12.0 && !isParachuting && !onZipline {
-		return &DetectionSignal{
-			Type:       CheatSpeed,
-			Score:      70.0,
-			Confidence: 0.88,
-			Reason:     fmt.Sprintf("Abnormal airborne horizontal movement at Y=%.1fm (speed: %.1f m/s)", currentPos.Y, speed3D),
-			Evidence: map[string]interface{}{
-				"pos_y":    currentPos.Y,
-				"speed_3d": speed3D,
-			},
-			Timestamp: currentTime,
-		}
 	}
 
 	return nil

@@ -1160,6 +1160,12 @@
               "Continue to Verification →";
             return;
           }
+          if (data.otpRequired === false) {
+            await handleVerifyOtp();
+            btn.disabled = false;
+            btn.querySelector(".btn-label-wrap").textContent = "Create Account";
+            return;
+          }
           goToOtpStep(em);
         } catch (err) {
           showAlert("error", "Network error. Please check your connection.");

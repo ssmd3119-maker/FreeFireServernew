@@ -7,7 +7,7 @@
  * (including the captain — the client shows the searching-for-match spinner for everyone).
  */
 
-const { EProtocol, EGroup, EGroupErr } = require('../protocol');
+const { EProtocol, EGroup, EGroupErr, EMatchmaking } = require('../protocol');
 const groups = require('../groups');
 const matchmaker = require('../matchmaker');
 

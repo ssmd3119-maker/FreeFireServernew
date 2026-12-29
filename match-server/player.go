@@ -11,8 +11,7 @@ import (
 // Fallback player identity, used only when cmd 440 carries no valid prepare_token
 // (e.g. a direct/manual test). Normally the player comes from the JWT prepare_token.
 const (
-	fallbackAccountID = 10000001
-	fallbackName      = "foices"
+	fallbackName = "foices"
 	// playerEntityID follows the reference PlayerIDGenerator: a u32 whose HIBYTE
 	// (bits 24-31) is the TEAM and whose low 24 bits are the slot. Team membership
 	// (enemy vs teammate, nametags, damage) is keyed by the hibyte — two entities are
@@ -57,6 +56,16 @@ const botSpawnOffset = 2.0
 // botPlayer builds the enemy bot's identity at the given entity id: same cosmetics as
 // the local player (so it renders a body) but a distinct account/name, spawned
 // botSpawnOffset metres in front of the local player and facing back at them.
+func botPlayerAt(pos, face message.Vec3, entity uint32) joinPlayer {
+	return joinPlayer{
+		AccountID: botAccountID,
+		EntityID:  entity,
+		Name:      botName,
+		SpawnPos:  pos,
+		SpawnFace: face,
+	}
+}
+
 func botPlayer(local joinPlayer, entity uint32) joinPlayer {
 	bot := joinPlayer{}
 	bot.AccountID = botAccountID
@@ -78,25 +87,26 @@ func botPlayer(local joinPlayer, entity uint32) joinPlayer {
 type joinPlayer = message.PlayerInfo
 
 // resolvePlayer verifies the cmd 440 prepare_token and returns the player it
-// describes (identity + cosmetics from the JWT `show` claim). A missing/invalid
-// token falls back to the stub player so a manual join still works.
-func resolvePlayer(tok string) joinPlayer {
-	p := joinPlayer{AccountID: fallbackAccountID, EntityID: playerEntityID, Name: fallbackName}
+// describes (identity + cosmetics from the JWT `show` claim). ok is false for a missing
+// or invalid token: such a connection must not play under somebody's account.
+func resolvePlayer(tok string) (_ joinPlayer, ok bool) {
+	p := joinPlayer{EntityID: playerEntityID, Name: fallbackName}
 	p.BattleFlag = defaultBattleFlag // equip a flag so flag emotes plant; the JWT overrides below if it carries one
 	if tok == "" {
-		log.Printf("[mm-udp] cmd 440 carried no prepare_token — using fallback player %d %q", p.AccountID, p.Name)
-		return p
+		log.Printf("[mm-udp] cmd 440 carried no prepare_token")
+		return p, false
 	}
 	claims, err := token.Verify(tok, cfg.jwtSecret)
 	if err != nil {
-		log.Printf("[mm-udp] prepare_token invalid (%v) — using fallback player %d %q", err, p.AccountID, p.Name)
-		return p
+		log.Printf("[mm-udp] prepare_token invalid: %v", err)
+		return p, false
 	}
-	if claims.AccountID != 0 {
-		p.AccountID = claims.AccountID
+	if claims.AccountID == 0 {
+		return p, false
 	}
-	p.MatchID = claims.MatchID   // shared match id (settlement idempotency key)
-	p.PreferTeam = claims.Team   // custom-room team (1/2); 0 => allocSlot balance-fills
+	p.AccountID = claims.AccountID
+	p.MatchID = claims.MatchID // shared match id (settlement idempotency key)
+	p.PreferTeam = claims.Team // custom-room team (1/2); 0 => allocSlot balance-fills
 	if claims.Role != 0 {
 		p.Role = claims.Role
 	}
@@ -116,14 +126,14 @@ func resolvePlayer(tok string) joinPlayer {
 		p.Avatar, p.Color, p.Head, p.Banner = s.Avatar, s.Color, s.Head, s.Banner
 		p.Clothes, p.Slots = s.Clothes, s.Slots
 		p.Emotes = s.Emotes
-		p.Shows = s.Shows // showcase items -> cmd-101 -> BaseProfileInfo.Shows[7] = result-screen display weapon
+		p.Shows = s.Shows      // showcase items -> cmd-101 -> BaseProfileInfo.Shows[7] = result-screen display weapon
 		if s.BattleFlag != 0 { // the player's real equipped flag, if the token carries one
 			p.BattleFlag = s.BattleFlag
 		}
 	}
 	log.Printf("[mm-udp] prepare_token OK: acc=%d name=%q region=%q role=%d match=%d map=%d mode=%d avatar=%d clothes=%d slots=%d emotes=%d",
 		p.AccountID, p.Name, claims.Region, p.Role, claims.MatchID, p.MapID, p.GameMode, p.Avatar, len(p.Clothes), len(p.Slots), len(p.Emotes))
-	return p
+	return p, true
 }
 
 // choosePlayerSpawn sets pl's authoritative spawn transform (cmd 101
@@ -144,16 +154,8 @@ func choosePlayerSpawn(pl *joinPlayer, used map[csArena]bool) csArena {
 
 	var arena csArena
 
-	// Training Grounds spawn selection removed; these requests use standard mode routing.
-	if pl.GameMode == 49 { // Lone Wolf 1v1 (GameMode 49)
-	} else if pl.GameMode == 49 {
-		arena = nextLoneWolfArena()
-		pl.SpawnPos, pl.SpawnFace = arena.spawnFor(localFaction)
-		log.Printf("[SPAWN] Mode=LONEWOLF cage=%q faction=%d pos=(%.1f,%.1f,%.1f)",
-			arena.City, localFaction, pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
-
 	// 3. Battle Royale (GameMode 1 = Ranked BR, 2 = Classic BR)
-	} else if pl.GameMode == 1 || pl.GameMode == 2 {
+	if pl.GameMode == 1 || pl.GameMode == 2 {
 		// Always start on Waiting Island — the airplane and parachute drop
 		// handle the transition to the actual BR map.
 		pl.SpawnPos, pl.SpawnFace = waitingIslandArena.spawnFor(localFaction)
@@ -161,19 +163,19 @@ func choosePlayerSpawn(pl *joinPlayer, used map[csArena]bool) csArena {
 		log.Printf("[SPAWN] Mode=BR_RANKED Map=%d WaitingIsland pos=(%.1f,%.1f,%.1f)",
 			pl.MapID, pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
 
-	// 4. Social / Friendship Island (GameMode 45 Craftland or explicit Social)
+		// 4. Social / Friendship Island (GameMode 45 Craftland or explicit Social)
 	} else if pl.GameMode == 45 || pl.GameMode == 46 {
 		pl.SpawnPos, pl.SpawnFace = socialIslandArena.spawnFor(localFaction)
 		arena = socialIslandArena
 		log.Printf("[SPAWN] Mode=SOCIAL_ISLAND pos=(%.1f,%.1f,%.1f)", pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
 
-	// 5. Snow Training (GameMode 47 or explicit Snow map)
+		// 5. Snow Training (GameMode 47 or explicit Snow map)
 	} else if pl.GameMode == 47 {
 		pl.SpawnPos, pl.SpawnFace = snowTrainingArena.spawnFor(localFaction)
 		arena = snowTrainingArena
 		log.Printf("[SPAWN] Mode=SNOW_TRAINING pos=(%.1f,%.1f,%.1f)", pl.SpawnPos.X, pl.SpawnPos.Y, pl.SpawnPos.Z)
 
-	// 6. Contra Squad (CS) / all other modes — random city rotation
+		// 6. Contra Squad (CS), Lone Wolf and all other modes — random city rotation
 	} else {
 		var available []csArena
 		for _, a := range allArenas() {

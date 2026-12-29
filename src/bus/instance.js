@@ -26,4 +26,13 @@ function getBus() {
   return bus;
 }
 
-module.exports = { getBus };
+/** Tell the game connection that an account changed in the database, so the lobby shows it at once. */
+function playerChanged(accountId) {
+  const b = getBus();
+  if (b && accountId) {
+    b.publishPS('player.updated', 'PlayerUpdated', { account_id: Number(accountId) })
+      .catch((e) => logger.warn(`[bus] player.updated uid=${accountId}: ${e.message}`));
+  }
+}
+
+module.exports = { getBus, playerChanged };

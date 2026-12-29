@@ -72,39 +72,20 @@ function DEFAULT_PLAYER() {
     rank: 1,
     ranking_points: 1000,
 
-    // BO / CS-RATING ladder. This is separate from ordinary CS (match_mode=1).
-    // 21 ranks: 5..25; five stars per rank; one star per ranked victory.
-    cs_ranking: {
-      season_id: 1,
-      ranking_points: 0,
-      rank: 5,
-      star: 0,
-      max_rank: 5,
-      peak_rank_pos: 0,
-      games_played: 0,
-      wins: 0,
-      kills: 0,
-      deaths: 0,
-      damage: 0,
-      hang_ups: 0,
-      is_hang_up_ban: false,
-      star_protect_points: 0,
-      cs_ranking_bot_points: 0
-    },
-    cs_rank: 5,
-    cs_star: 0,
-    cs_ranking_points: 0,
+    // CS ranked lives in bo_ranking (handlers/_boRanking.js creates it on first use).
     coins: 50000,
     gems: 10000,
     role: 1,
 
     skateboard_id: 0,
-    elite_pass: true,
-    ep_badge_count: 1000,
+    // Nothing of the Elite Pass is free: medals come from missions or are bought with diamonds, and so
+    // is the pass itself.
+    elite_pass: false,
+    ep_badge_count: 0,
     ep_badge_id: 1001000044,
     ep_event_id: 44,
-    ep_current_badge_count: 1000,
-    ep_legacy_badge_count: 1280372,
+    ep_current_badge_count: 0,
+    ep_legacy_badge_count: 0,
     ep_migrated_to_ep44: true,
     game_server_id: '',
 

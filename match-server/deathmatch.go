@@ -48,6 +48,11 @@ func (m *Match) deathPos(entity uint32) message.Vec3 {
 	if m.botEntity != 0 && entity == m.botEntity {
 		return m.bot.SpawnPos
 	}
+	for _, b := range m.bots {
+		if b.entity == entity {
+			return b.pos
+		}
+	}
 	if vs := m.sessionByEntity(entity); vs != nil {
 		if vs.playerPos != (message.Vec3{}) {
 			return vs.playerPos
@@ -64,8 +69,9 @@ func (m *Match) applyDamage(victim, attacker uint32, dmg uint16, bodyPart uint8)
 	if m.roundOver {
 		return
 	}
-	// In Battle Royale, Waiting Island is completely peaceful: no damage and no kills.
-	if m.isBR() && m.phase < phFight {
+	// Nobody can be hurt before the fight starts: Waiting Island in Battle Royale, the buy phase in the
+	// round modes. Training Grounds has no such phases.
+	if !m.isTraining() && m.phase != phFight {
 		return
 	}
 	if m.lifeOf(victim) == lifeKnocked {
@@ -79,15 +85,13 @@ func (m *Match) applyDamage(victim, attacker uint32, dmg uint16, bodyPart uint8)
 	if !ok || cur == 0 {
 		return
 	}
-	if dmg >= cur {
-		cur = 0
-	} else {
-		cur -= dmg
-	}
+	dealt := uint32(min(dmg, cur)) // the scoreboard counts HP really removed, not overkill
+	cur -= min(dmg, cur)
 	m.hp[victim] = cur
+	m.hpDirty = true
 	weapon, _ := m.resolveKillWeapon(attacker) // for the hit-direction indicator + spectator relays
 	if attacker != 0 && m.teamOf(attacker) != m.teamOf(victim) {
-		m.damage[attacker] += uint32(dmg) // scoreboard total damage (PRI field 31)
+		m.damage[attacker] += dealt // scoreboard total damage (PRI field 31)
 		// Floating damage numbers (cmd 168). The shooter renders its own locally, so send it to the
 		// SHOOTER too (suppressed live via the own-shooter gate) — that puts it in the shooter's replay
 		// RECORDING, where the handler's replay branch shows it. Also relayed to spectators of the
@@ -140,7 +144,7 @@ func (m *Match) damageKnocked(victim, attacker uint32, dmg uint16) {
 		return
 	}
 	if attacker != 0 && m.teamOf(attacker) != m.teamOf(victim) {
-		m.damage[attacker] += uint32(dmg) // scoreboard total damage (PRI field 31)
+		m.damage[attacker] += min(uint32(dmg), uint32(m.hp[victim])) // scoreboard total damage (PRI field 31)
 	}
 	if dmg >= ks.hp {
 		ks.hp = 0
@@ -148,6 +152,7 @@ func (m *Match) damageKnocked(victim, attacker uint32, dmg uint16) {
 		m.finalizeKnock(victim, ks)
 		return
 	}
+	m.hpDirty = true
 	ks.hp -= dmg
 	m.hp[victim] = ks.hp // PRI streams the draining bleed pool as the downed player's HP
 	if vs := m.sessionByEntity(victim); vs != nil {
@@ -160,7 +165,7 @@ func (m *Match) damageKnocked(victim, attacker uint32, dmg uint16) {
 // path. A knock that empties the team force-eliminates the whole team.
 func (m *Match) downOrKill(victim, attacker uint32, bodyPart uint8) {
 	team := m.teamOf(victim)
-	if m.teamSize(team) <= 1 {
+	if m.sessionByEntity(victim) == nil || m.teamSize(team) <= 1 { // bots are never knocked, nobody revives them
 		m.killEntity(victim, attacker, bodyPart)
 		return
 	}
@@ -202,6 +207,7 @@ func (m *Match) knockPlayer(victim, attacker uint32, bodyPart uint8) {
 func (m *Match) finalizeKnock(entity uint32, ks *knockState) {
 	m.creditDeath(entity, ks.killer)
 	m.life[entity] = lifeDead
+	m.markDied(entity)
 	m.hp[entity] = 0
 	if vs := m.sessionByEntity(entity); vs != nil {
 		vs.onDownedOrKilled("finalized_knock")
@@ -216,6 +222,14 @@ func (m *Match) finalizeKnock(entity uint32, ks *knockState) {
 		observe = m.spectateFor(entity) // watch a live teammate (or an enemy at round-end), not own corpse
 	}
 	m.emitDeath(entity, ks.killer, uint32(ks.weapon), uint32(ks.weaponSkin), observe, ks.bodyPart, ks.pos, false, pendingRevive)
+}
+
+func (m *Match) markDied(entity uint32) {
+	if m.diedAt == nil {
+		m.diedAt = map[uint32]time.Time{}
+	}
+	m.diedAt[entity] = time.Now()
+	m.hpDirty = true
 }
 
 // creditDeath records a death for the scoreboard: +1 death for the victim, and +1 kill (plus the
@@ -259,7 +273,9 @@ func (m *Match) killEntity(victim, killer uint32, bodyPart uint8) {
 	m.creditDeath(victim, killer)
 	weapon, skin := m.resolveKillWeapon(killer)
 	m.life[victim] = lifeDead
+	m.markDied(victim)
 	m.hp[victim] = 0
+	m.dropBotLoot(victim)
 	if vs := m.sessionByEntity(victim); vs != nil {
 		vs.onDownedOrKilled("killed")
 	}
@@ -280,6 +296,7 @@ func (m *Match) killEntity(victim, killer uint32, bodyPart uint8) {
 // pawn (down) for the round-transition revive; observe is the dead client's spectate focus (0 = none,
 // e.g. the bot or a match-ending death).
 func (m *Match) emitDeath(victim, killer, weapon, weaponSkin, observe uint32, bodyPart uint8, pos message.Vec3, system, pendingRevive bool) {
+	m.countShotgunKill(victim, killer, weapon)
 	body := message.PlayerDead(victim, killer, weapon, weaponSkin, observe, bodyPart, pos, system, pendingRevive)
 	m.broadcastData(packet.CmdDead, body,
 		fmt.Sprintf("cmd=107 DEAD victim=%#x killer=%#x weapon=%d observe=%#x pending=%v", victim, killer, weapon, observe, pendingRevive))
@@ -371,13 +388,14 @@ func (m *Match) reviveAll() {
 	for _, p := range m.players {
 		m.life[p.entityID] = lifeAlive
 		m.hp[p.entityID] = m.settings.maxHP
-		p.observing = 0                           // back alive -> no longer spectating (clears OB_COUNT + the relays)
-		p.ResetSkillState("round_revive")         // a fresh round/revive -> the active skill is usable again
+		p.observing = 0                   // back alive -> no longer spectating (clears OB_COUNT + the relays)
+		p.ResetSkillState("round_revive") // a fresh round/revive -> the active skill is usable again
 	}
 	if m.botEntity != 0 {
 		m.life[m.botEntity] = lifeAlive
 		m.hp[m.botEntity] = m.settings.maxHP
 	}
+	m.resetBotsRound()
 	m.knock = map[uint32]*knockState{}
 	m.rescues = map[uint32]*rescueState{}
 	m.roundOver = false
@@ -390,6 +408,14 @@ func (m *Match) spectateFor(victim uint32) uint32 {
 	team := m.teamOf(victim)
 	if e := m.firstAlive(team, victim); e != 0 {
 		return e
+	}
+	if m.isBR() { // more than two teams
+		for _, t := range []byte{1, 2, brBotTeam} {
+			if e := m.firstAlive(t, victim); e != 0 {
+				return e
+			}
+		}
+		return 0
 	}
 	return m.firstAlive(otherTeam(team), victim)
 }
@@ -404,6 +430,11 @@ func (m *Match) firstAlive(team byte, except uint32) uint32 {
 	}
 	if team == enemyTeamID && m.botEntity != 0 && m.botEntity != except && m.lifeOf(m.botEntity) == lifeAlive {
 		return m.botEntity
+	}
+	for _, b := range m.bots {
+		if b.team == team && b.entity != except && m.lifeOf(b.entity) == lifeAlive {
+			return b.entity
+		}
 	}
 	return 0
 }
@@ -427,8 +458,8 @@ func (m *Match) deadHumans() []*session {
 // client clears the pawn's dead flag + un-spectates (the dead client was watching a teammate). HP
 // comes from the still-bound PRI stream. Generalises the old 1v1 respawnLocalPlayer.
 func (m *Match) respawnPlayer(p *session) {
-	p.observing = 0 // cmd 388 un-spectates the client; drop the server-side focus to match
-	p.ResetSkillState("player_respawn")  // resurrected -> make the active skill usable again
+	p.observing = 0                     // cmd 388 un-spectates the client; drop the server-side focus to match
+	p.ResetSkillState("player_respawn") // resurrected -> make the active skill usable again
 	yaw := yawByte(p.player.SpawnFace)
 	m.broadcastData(packet.CmdNotifyRevive, message.NotifyRevive(p.entityID, p.player.SpawnPos, yaw),
 		fmt.Sprintf("cmd=388 revive ent=%#x pos=(%.1f,%.1f,%.1f) yaw=%d", p.entityID, p.player.SpawnPos.X, p.player.SpawnPos.Y, p.player.SpawnPos.Z, yaw))
@@ -490,6 +521,9 @@ func (m *Match) stepRescue(now time.Time) {
 
 // completeRescue un-knocks a target at reviveHP and broadcasts cmd 140 so every client un-crawls it.
 func (m *Match) completeRescue(r *rescueState) {
+	if rs := m.sessionByEntity(r.reviver); rs != nil {
+		rs.revives++
+	}
 	m.life[r.target] = lifeAlive
 	m.hp[r.target] = reviveHP
 	delete(m.knock, r.target)

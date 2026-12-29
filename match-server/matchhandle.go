@@ -15,7 +15,7 @@ package main
 // MatchHandle is the manager's view of a match: can it take another player, claim a slot, and wire a
 // player in. Reaping compares handles by identity, so it needs no method here.
 type MatchHandle interface {
-	canAdmit() bool               // not ended and below the roster cap
+	canAdmit(s *session) bool     // same mode, not ended and below the roster cap
 	reserve()                     // claim a roster slot (called under the manager lock)
 	admit(s *session, fresh bool) // wire the player in; fresh == its first player (starts run())
 }
@@ -36,7 +36,30 @@ func (localFactory) create(first *session) MatchHandle { return newMatch(first) 
 // canAdmit gates the manager's join routing: a match takes a new player only while it is still gathering
 // players — not ended, not yet STARTED (locked once it proceeds past waiting-for-players), and below the
 // roster cap. Once m.started, latecomers fall through to a fresh match.
-func (m *Match) canAdmit() bool { return !m.ended && !m.started && m.reserved < maxPlayers }
+func (m *Match) canAdmit(s *session) bool {
+	return !m.ended && !m.started && m.reserved < maxPlayers && m.key.accepts(keyOf(s.player))
+}
+
+// matchKey identifies what a match was created for. It is fixed at creation, so the manager can read
+// it from the receive goroutine.
+type matchKey struct {
+	mapID, gameMode, matchMode uint32
+	matchID                    uint64
+	arranged                   bool // the lobby arranged the teams (custom room or lobby group)
+}
+
+func keyOf(p joinPlayer) matchKey {
+	return matchKey{p.MapID, p.GameMode, p.MatchMode, p.MatchID, p.PreferTeam != 0}
+}
+
+// accepts: only players of the same mode share a match. Solo queuers of different match ids may be
+// merged, but a match with arranged teams takes only its own players.
+func (k matchKey) accepts(o matchKey) bool {
+	if k.mapID != o.mapID || k.gameMode != o.gameMode || k.matchMode != o.matchMode {
+		return false
+	}
+	return k.matchID == o.matchID || (!k.arranged && !o.arranged)
+}
 
 func (m *Match) reserve() { m.reserved++ }
 

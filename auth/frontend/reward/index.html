@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Redeem a code | KYZE</title>
+  <meta name="theme-color" content="#06080a">
+  <link rel="icon" type="image/png" href="/assets/branding/logo.png">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/kyze-ui.css">
+  <link rel="stylesheet" href="/static/portal.css">
+</head>
+<body>
+<div class="lg-ambient-canvas" aria-hidden="true"></div>
+<header class="p-top"><a class="p-brand" href="/"><img src="/assets/branding/logo.png" alt=""><span><b>KYZE</b> SERVER</span></a><a class="lg-btn lg-btn-secondary sm" href="/shop">Shop</a></header>
+<main class="p-main p-narrow">
+  <h1>Redeem a code</h1><p class="muted">Sign in, then enter your reward code.</p>
+  <form class="card" id="login"><h2>Sign in</h2>
+    <label class="field"><span>Email or username</span><input class="f" id="u" autocomplete="username" required></label>
+    <label class="field"><span>Password</span><input class="f" id="p" type="password" autocomplete="current-password" required></label>
+    <button class="lg-btn lg-btn-primary lg-btn-block">Sign in</button>
+    <p class="small muted" style="margin-top:14px">No account? <a href="/register" style="color:var(--ex-accent)">Create one</a></p></form>
+  <div id="in" hidden><form class="card" id="redeem"><h2>Reward code</h2>
+    <label class="field"><span>Code</span><input class="f mono" id="code" autocapitalize="characters" autocomplete="off" required></label>
+    <button class="lg-btn lg-btn-primary lg-btn-block" data-i="gift">Redeem</button></form>
+    <div class="card"><h2>Your rewards</h2><ul class="list" id="hist"></ul></div></div>
+  <div class="note" id="msg" role="status" hidden></div><p class="foot muted small">Independent community project. Not affiliated with Garena or Free Fire.</p></main>
+<script src="/static/portal.js"></script>
+<script>
+var tok=sessionStorage.getItem('kyze_token');
+function A(){return {Authorization:'Bearer '+tok}}
+async function show(){var d=tok&&await api('GET','/api/redeem/history',null,A());
+  if(!d||!d._ok){tok=null;sessionStorage.removeItem('kyze_token');$('login').hidden=false;$('in').hidden=true;return}
+  $('login').hidden=true;$('in').hidden=false;
+  $('hist').innerHTML=d.history.map(function(h){return '<li><span class="g mono">'+esc(h.code)+'</span><span>'+esc(h.reward_amount)+' '+esc(h.reward_type)+'</span></li>'}).join('')||'<li class="muted">Nothing redeemed yet.</li>'}
+$('login').onsubmit=async function(e){e.preventDefault();note($('msg'));
+  var d=await api('POST','/api/auth/login',{username:$('u').value,password:$('p').value});
+  if(!d.success)return note($('msg'),'err',d.message||'Could not sign in.');
+  tok=d.access_token;sessionStorage.setItem('kyze_token',tok);$('p').value='';show()};
+$('redeem').onsubmit=async function(e){e.preventDefault();var d=await api('POST','/api/redeem',{code:$('code').value},A());
+  note($('msg'),d.success?'ok':'err',d.message||'Could not redeem this code.');if(d.success){$('code').value='';show()}};
+show();
+live(async function(){if(!tok||$('in').hidden)return;var d=await api('GET','/api/redeem/history',null,A());if(d._ok||d._status===401)show()},10000);
+</script>
+</body>
+</html>

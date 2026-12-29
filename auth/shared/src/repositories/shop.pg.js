@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const { changeBalance } = require('./wallet');
+const { logger } = require('../logger');
 
 function createShopRepoPg({ pool, schema }) {
   const PACKAGES_TABLE = `${schema}.shop_packages`;
@@ -46,11 +48,11 @@ function createShopRepoPg({ pool, schema }) {
 
     // 1. Try finding in public.accounts by account_id (UID) or open_id
     try {
-      const isNumeric = /^\d+$/.test(cleanId);
+      const isNumeric = /^\d{1,18}$/.test(cleanId);
       let query = `SELECT account_id, open_id, nickname, region, level, state FROM public.accounts WHERE `;
       const params = [];
       if (isNumeric) {
-        query += `account_id = $1 OR open_id = $1 LIMIT 1`;
+        query += `account_id = $1::bigint OR open_id = $1::text LIMIT 1`;
         params.push(cleanId);
       } else {
         query += `open_id = $1 LIMIT 1`;
@@ -76,19 +78,19 @@ function createShopRepoPg({ pool, schema }) {
         };
       }
     } catch (err) {
-      // Continue to guests fallback
+      logger.error({ err }, 'shop player lookup (game store) failed');
     }
 
     // 2. Fallback to auth.guests by uid or open_id or email
     try {
-      const isNumeric = /^\d+$/.test(cleanId);
+      const isNumeric = /^\d{1,18}$/.test(cleanId);
       let query = `SELECT open_id, uid, dc_handle, dc_email FROM ${GUESTS_TABLE} WHERE `;
       const params = [];
       if (isNumeric) {
-        query += `uid = $1 OR open_id = $1 LIMIT 1`;
+        query += `uid = $1::bigint OR open_id = $1::text LIMIT 1`;
         params.push(cleanId);
       } else {
-        query += `open_id = $1 OR dc_handle ILIKE $1 OR dc_email ILIKE $1 LIMIT 1`;
+        query += `open_id = $1 LIMIT 1`;
         params.push(cleanId);
       }
 
@@ -107,7 +109,7 @@ function createShopRepoPg({ pool, schema }) {
         };
       }
     } catch (err) {
-      // ignore
+      logger.error({ err }, 'shop player lookup (auth store) failed');
     }
 
     return null;
@@ -119,7 +121,7 @@ function createShopRepoPg({ pool, schema }) {
       throw new Error('Selected package does not exist or is inactive');
     }
 
-    const orderId = `ORD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const orderId = `ORD-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
     const totalAmount = pkg.amount + pkg.bonus;
 
     const { rows } = await pool.query(
@@ -208,27 +210,17 @@ function createShopRepoPg({ pool, schema }) {
       );
 
       const diamondsToAdd = Number(order.total_amount);
-      const targetUid = Number(order.player_id);
-      const openId = order.open_id;
-
-      // Real server-side diamonds grant to public.accounts
-      try {
-        await client.query(
-          `UPDATE public.accounts
-           SET state = jsonb_set(
-             jsonb_set(
-               COALESCE(state, '{}'::jsonb),
-               '{gems}',
-               to_jsonb(COALESCE((state->>'gems')::int, 0) + $1)
-             ),
-             '{wallet,gems}',
-             to_jsonb(COALESCE((state->'wallet'->>'gems')::int, 0) + $1)
-           )
-           WHERE account_id = $2 OR (open_id IS NOT NULL AND open_id = $3)`,
-          [diamondsToAdd, targetUid, openId]
-        );
-      } catch (dbErr) {
-        // Log silently
+      const credited = await changeBalance(client, {
+        openId: order.open_id, uid: order.player_id, field: 'gems', amount: diamondsToAdd,
+      });
+      if (credited !== 1) {
+        // Never mark an order complete unless the diamonds really arrived.
+        await client.query('ROLLBACK');
+        return {
+          success: false,
+          reason: 'NO_GAME_ACCOUNT',
+          message: 'This player has not entered the game yet, so diamonds cannot be delivered.',
+        };
       }
 
       await client.query('COMMIT');
@@ -289,7 +281,16 @@ function createShopRepoPg({ pool, schema }) {
     }));
   }
 
+  async function cancelOrder(orderId) {
+    const { rows } = await pool.query(
+      `UPDATE ${ORDERS_TABLE} SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING' RETURNING *`,
+      [orderId]
+    );
+    return rows[0] || null;
+  }
+
   return {
+    cancelOrder,
     listActivePackages,
     getPackageById,
     lookupPlayer,

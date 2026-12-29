@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Admin | KYZE</title>
+  <meta name="theme-color" content="#06080a">
+  <link rel="icon" type="image/png" href="/assets/branding/logo.png">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/kyze-ui.css">
+  <link rel="stylesheet" href="/static/portal.css">
+</head>
+<body>
+<div class="lg-ambient-canvas" aria-hidden="true"></div>
+<header class="p-top"><a class="p-brand" href="/"><img src="/assets/branding/logo.png" alt=""><span><b>KYZE</b> SERVER</span></a><button class="lg-btn lg-btn-secondary sm" id="out" data-i="out" hidden>Sign out</button></header>
+<main class="p-main p-narrow" id="login" hidden><h1>Admin sign-in</h1><p class="muted">Manage keys, players, orders and rewards.</p>
+  <form class="card" id="lf"><label class="field"><span>Admin password</span><input class="f" id="pw" type="password" autocomplete="current-password" required></label>
+  <button class="lg-btn lg-btn-primary lg-btn-block">Sign in</button><div class="note" id="lm" role="alert" hidden></div></form></main>
+<main class="p-main" id="app" hidden><h1>Admin</h1>
+  <div class="tabs" role="tablist"><button role="tab" data-t="home" data-i="home">Overview</button><button role="tab" data-t="keys" data-i="key">Keys</button><button role="tab" data-t="players" data-i="users">Players</button><button role="tab" data-t="orders" data-i="cart">Orders</button><button role="tab" data-t="rewards" data-i="gift">Rewards</button><button role="tab" data-t="log" data-i="log">Activity</button></div>
+  <div class="note" id="msg" role="status" hidden></div><div id="view"></div></main>
+<script src="/static/portal.js"></script>
+<script>
+var tok=sessionStorage.getItem('kyze_admin'),tab='home',q='';
+var m=location.hash.match(/token=([0-9a-f]+)/);if(m){tok=m[1];sessionStorage.setItem('kyze_admin',tok);history.replaceState(null,'',location.pathname)}
+async function ad(method,path,body){var d=await api(method,'/admin/api'+path,body,{'x-admin-token':tok||''});if(d._status===401)signedOut();return d}
+function signedOut(){tok=null;sessionStorage.removeItem('kyze_admin');$('login').hidden=false;$('app').hidden=true;$('out').hidden=true}
+function when(t){return t?new Date(t).toLocaleString():''}
+function btn(act,id,label,cls){return '<button class="lg-btn lg-btn-secondary sm '+(cls||'')+'" data-act="'+act+'" data-id="'+esc(id)+'">'+label+'</button>'}
+function empty(t){return '<li class="muted">'+t+'</li>'}
+var V={
+ home:async function(){var d=await ad('GET','/stats'),s=d.metrics,y=d.system;if(!s)return '';
+  return '<div class="grid" style="margin-top:18px">'+[['Players',s.totalPlayers],['Keys',s.totalKeys],['Orders',s.totalOrders],['Reward codes',s.totalCodes],['CPU',y.cpu+'%'],['Memory',y.memoryPercent+'%'],['Disk',y.diskPercent+'%']].map(function(x){return '<div class="card stat" style="margin:0"><span class="muted small">'+x[0]+'</span><b>'+esc(x[1])+'</b></div>'}).join('')+'</div>'},
+ keys:async function(){var d=await ad('GET','/keys');return '<form class="card row" data-form="gen"><label class="field"><span>How many keys (1 to 50)</span><input class="f" name="count" type="number" min="1" max="50" value="1"></label><button class="lg-btn lg-btn-primary">Create keys</button></form><div class="card"><h2>Access keys</h2><ul class="list">'+((d.keys||[]).map(function(k){var u=k.status==='unused';return '<li><span class="g mono">'+esc(k.key)+'</span><span class="tag '+(u?'ok':'')+'">'+(u?'Unused':'Used')+'</span>'+(u?btn('copy',k.key,'Copy'):'')+btn('delkey',k.key,'Delete','danger')+'</li>'}).join('')||empty('No keys yet. Create one so a player can register.'))+'</ul></div>'},
+ players:async function(){var d=await ad('GET','/players?limit=100&search='+encodeURIComponent(q));return '<form class="card row" data-form="find"><label class="field"><span>Email, username or UID</span><input class="f" name="q" value="'+esc(q)+'"></label><button class="lg-btn lg-btn-primary">Search</button></form><div class="card"><h2>Players</h2><ul class="list">'+((d.players||[]).map(function(p){return '<li><span class="g"><strong>'+esc(p.nickname||'No name')+'</strong> '+(p.banned?'<span class="tag bad">Banned</span>':'')+'<br><span class="muted small">UID '+esc(p.uid)+' · '+esc(p.email)+'</span></span>'+btn('gems',p.uid,'Add diamonds')+btn('kick',p.uid,'Sign out')+(p.banned?btn('unban',p.uid,'Unban'):btn('ban',p.uid,'Ban','danger'))+'</li>'}).join('')||empty('No players found.'))+'</ul></div>'},
+ orders:async function(){var d=await ad('GET','/shop/orders');return '<div class="card"><h2>Orders</h2><ul class="list">'+((d.orders||[]).map(function(o){var w=o.status==='PENDING';return '<li><span class="g"><strong>'+esc(o.total_amount)+' diamonds</strong> · '+esc(o.price)+' '+esc(o.currency)+'<br><span class="muted small">Player '+esc(o.player_id)+' · '+esc(o.id)+' · '+esc(when(o.created_at))+'</span></span><span class="tag '+(o.status==='COMPLETED'?'ok':'')+'">'+esc(o.status)+'</span>'+(w?btn('approve',o.id,'Confirm payment')+btn('cancel',o.id,'Cancel','danger'):'')+'</li>'}).join('')||empty('No orders yet.'))+'</ul></div>'},
+ rewards:async function(){var d=await ad('GET','/rewards');return '<form class="card row" data-form="reward"><label class="field"><span>Reward</span><select class="f" name="rewardType"><option value="diamonds">Diamonds</option><option value="coins">Coins</option><option value="vip">VIP role</option></select></label><label class="field"><span>Amount</span><input class="f" name="rewardAmount" type="number" min="1" value="100"></label><label class="field"><span>Uses per code</span><input class="f" name="maxUses" type="number" min="1" value="1"></label><button class="lg-btn lg-btn-primary">Create code</button></form><div class="card"><h2>Reward codes</h2><ul class="list">'+((d.codes||[]).map(function(c){return '<li><span class="g"><span class="mono">'+esc(c.code)+'</span><br><span class="muted small">'+esc(c.reward_amount)+' '+esc(c.reward_type)+' · used '+esc(c.used_count)+' of '+esc(c.max_uses)+'</span></span><span class="tag '+(c.is_active?'ok':'bad')+'">'+(c.is_active?'Active':'Off')+'</span>'+btn('copy',c.code,'Copy')+btn(c.is_active?'off':'on',c.code,c.is_active?'Turn off':'Turn on')+btn('delcode',c.code,'Delete','danger')+'</li>'}).join('')||empty('No reward codes yet.'))+'</ul></div>'},
+ log:async function(){var d=await ad('GET','/audit?lines=100');return '<div class="card"><h2>Recent activity</h2><ul class="list">'+((d.events||[]).map(function(e){return '<li><span class="g"><strong>'+esc(e.event.replace(/_/g,' '))+'</strong><br><span class="muted small">'+esc(when(e.created_at))+(e.uid?' · UID '+esc(e.uid):'')+' · '+esc(e.ip||'no address')+'</span></span></li>'}).join('')||empty('Nothing logged yet.'))+'</ul></div>'}
+};
+async function draw(){document.querySelectorAll('[data-t]').forEach(function(b){b.setAttribute('aria-selected',b.dataset.t===tab)});var t=tab,h=await V[t]();if(tok&&t===tab){$('login').hidden=true;$('app').hidden=false;$('out').hidden=false;$('view').innerHTML=h}}
+// Live update: swap only the lists and numbers, so a form being filled in is left alone.
+async function refresh(){if(!tok||$('app').hidden)return;var t=tab,h=await V[t]();if(!tok||t!==tab||!h)return;var n=document.createElement('div');n.innerHTML=h;
+ var a=$('view').querySelectorAll('.list,.grid'),b=n.querySelectorAll('.list,.grid');if(a.length!==b.length)return draw();
+ a.forEach(function(x,i){if(x.innerHTML!==b[i].innerHTML&&!x.contains(document.activeElement))x.innerHTML=b[i].innerHTML})}
+live(refresh,4000);
+function done(d,text){note($('msg'),d._ok?'ok':'err',d._ok?text:(d.error||'That did not work.'));draw()}
+$('lf').onsubmit=async function(e){e.preventDefault();note($('lm'));var d=await api('POST','/admin/api/login',{password:$('pw').value});if(!d.token)return note($('lm'),'err',d.error||'Could not sign in.');tok=d.token;sessionStorage.setItem('kyze_admin',tok);$('pw').value='';draw()};
+$('out').onclick=async function(){await ad('POST','/logout');signedOut()};
+document.querySelector('.tabs').onclick=function(e){var b=e.target.closest('[data-t]');if(b){tab=b.dataset.t;note($('msg'));draw()}};
+$('view').onsubmit=async function(e){e.preventDefault();var f=e.target,o=Object.fromEntries(new FormData(f)),k=f.dataset.form,d;
+ if(k==='find'){q=o.q.trim();return draw()}
+ if(k==='gen'){d=await ad('POST','/keys/generate',o);return done(d,'Created: '+(d.keys||[]).join(', '))}
+ if(k==='reward'){d=await ad('POST','/rewards/generate',Object.assign({count:1,prefix:'KYZE'},o));return done(d,'Created: '+(d.codes||[]).map(function(c){return c.code}).join(', '))}};
+$('view').onclick=async function(e){var b=e.target.closest('[data-act]');if(!b)return;var a=b.dataset.act,id=b.dataset.id,u=encodeURIComponent(id),n;
+ if(a==='copy'){try{await navigator.clipboard.writeText(id);note($('msg'),'ok','Copied '+id)}catch(x){prompt('Copy this:',id)}return}
+ if(a==='gems'){n=prompt('How many diamonds to add for UID '+id+'?','100');if(!n)return;return done(await ad('POST','/players/'+u+'/currency',{currency:'diamonds',amount:n,action:'add'}),'Added '+n+' diamonds.')}
+ if(a==='on'||a==='off')return done(await ad('PATCH','/rewards/'+u+'/status',{isActive:a==='on'}),'Code updated.');
+ if(a==='unban')return done(await ad('POST','/players/'+u+'/unban',{}),'Player unbanned.');
+ var ask={ban:'Ban player '+id+'?',kick:'Sign player '+id+' out?',delkey:'Delete key '+id+'?',delcode:'Delete code '+id+'?',approve:'Confirm that payment for '+id+' arrived? Diamonds are added right away.',cancel:'Cancel order '+id+'?'}[a];
+ if(!confirm(ask))return;
+ var r={ban:['POST','/players/'+u+'/ban'],kick:['POST','/players/'+u+'/kick'],delkey:['DELETE','/keys/'+u],delcode:['DELETE','/rewards/'+u],approve:['POST','/shop/orders/'+u+'/approve'],cancel:['POST','/shop/orders/'+u+'/cancel']}[a];
+ done(await ad(r[0],r[1]),'Done.')};
+tok?draw():signedOut();
+</script>
+</body>
+</html>

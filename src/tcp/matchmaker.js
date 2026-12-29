@@ -47,26 +47,90 @@ const LOCK_KEY = 'mm:leader';  // Redis lease: the ACTIVE matchmaker holds this 
 let host = '127.0.0.1';
 getLocalIp().then((ip) => { if (ip) host = ip; }).catch(() => {});
 
+// Lone Wolf (43) and Team Deathmatch (24) have maps of their own (Iron Cage, Workshop) and the server has
+// no coordinates for them. Both are played on the Clash Squad scene of Bermuda: the client is told to
+// load that scene, while the match server gets the real mode and plays 1v1 or 4v4 rounds.
+const HOSTED_ON_CS = new Set([24, 43]);
+function sceneOf(mode) {
+  return HOSTED_ON_CS.has(Number(mode.game_mode)) ? { ...mode, map_id: 1, game_mode: 15 } : mode;
+}
+
 const modeKey = (m) => `${m.match_mode}:${m.game_mode}:${m.map_id}:${m.difficulty || 0}`;
 
 function staticAddr() {
-  // PUBLIC_IP (VPS public IP from .env) wins over the (possibly placeholder)
-  // MATCH_PUBLIC_HOST domain, so a client without a real domain can still dial
-  // the UDP match server on the VPS IP.
+  // PUBLIC_IP (VPS public IP from .env) wins, then config/tunnels.json, then
+  // config.domains.match, then LAN fallback.
+  const { getTunnels } = require('../../config/tunnels');
+  const t = getTunnels();
   const publicIp = process.env.PUBLIC_IP || '';
-  const matchHost = publicIp || (config.domains && config.domains.match) || host;
+  const matchHost = publicIp || t.match || t.public_ip || (config.domains && config.domains.match) || host;
   return `${matchHost}:${(config.protocol && config.protocol.gameServerPort) || '10100'}`;
 }
 
 // --- gateway-facing API: write the SHARED queue (no local tick) -------------
 
+// Local in-memory fallback when Redis (REDIS_URL) is disabled.
+let localMatchSeq = 0;
+const localQueue = new Map(); // accountId -> { account, gateway, mode, group, timer }
+const LOCAL_MATCH_DELAY_MS = 1500;
+
+function enqueueLocal(account, gateway, mode, group) {
+  const accountId = Number(account.uid || account.account_id);
+  if (!accountId || !gateway || typeof gateway.notify !== 'function') return;
+  const prev = localQueue.get(accountId);
+  if (prev && prev.timer) clearTimeout(prev.timer);
+
+  const entry = { account, gateway, mode, group, timer: null };
+  localQueue.set(accountId, entry);
+  logger.info(`[mm-local] enqueue uid=${accountId} mode=${modeKey(mode)} group=${group}`);
+
+  entry.timer = setTimeout(() => {
+    const cur = localQueue.get(accountId);
+    if (!cur || cur !== entry) return;
+    localQueue.delete(accountId);
+    try {
+      const matchId = ++localMatchSeq;
+      const serverAddr = staticAddr();
+      const secret = '00112233445566778899aabbccddeeff';
+      const prepareToken = buildPrepareToken(account, matchId, 0, mode);
+      const ok = gateway.notify(
+        accountId,
+        EProtocol.MATCHMAKING,
+        EMatchmaking.MATCHMAKINGSUSS_NTF,
+        'MatchmakingSussNtf',
+        {
+          match_id: matchId,
+          server_addr: serverAddr,
+          secret,
+          prepare_token: prepareToken,
+          sleep_ms: 1,
+          map_id: sceneOf(mode).map_id,
+          game_mode: sceneOf(mode).game_mode,
+          match_mode: (mode.match_mode || 6),
+          difficulty: mode.difficulty || 0,
+          use_cache: false,
+          first_login: false
+        }
+      );
+      logger.info(`[mm-local] MATCH #${matchId} mode=${modeKey(mode)} uid=${accountId} -> ${serverAddr} (delivered=${!!ok})`);
+    } catch (e) {
+      logger.error(`[mm-local] form match failed uid=${accountId}: ${e.message}`);
+    }
+  }, LOCAL_MATCH_DELAY_MS);
+  if (entry.timer.unref) entry.timer.unref();
+}
+
 // groupId: the lobby team (Duo/Squad) the player was queued with. Members of one
 // group are always placed in the same match and on the same team (see formMatch).
-function enqueue(account, _gateway, mode, groupId = 0) {
+function enqueue(account, gateway, mode, groupId = 0) {
   const accountId = account.uid || account.account_id;
-  const bus = getBus();
-  if (!bus || !accountId) return;
+  if (!accountId) return;
   const group = Number(groupId) || 0;
+  const bus = getBus();
+  if (!bus) {
+    enqueueLocal(account, gateway, mode, group);
+    return;
+  }
   bus.hset(QUEUE_KEY, accountId, JSON.stringify({ node: config.nodeId, mode, group, joinedAt: Date.now() }))
     .catch((e) => logger.warn(`[mm] enqueue uid=${accountId}: ${e.message}`));
   logger.info(`[mm] enqueue uid=${accountId} mode=${modeKey(mode)} group=${group}`);
@@ -77,14 +141,22 @@ function enqueue(account, _gateway, mode, groupId = 0) {
 const GROUP_SETTLE_MS = 500;
 
 function cancel(accountId) {
+  if (!accountId) return;
   const bus = getBus();
-  if (!bus || !accountId) return;
+  if (!bus) {
+    const id = Number(accountId);
+    const entry = localQueue.get(id);
+    if (entry && entry.timer) clearTimeout(entry.timer);
+    localQueue.delete(id);
+    logger.info(`[mm-local] cancel uid=${id}`);
+    return;
+  }
   bus.hdel(QUEUE_KEY, accountId).catch((e) => logger.warn(`[mm] cancel uid=${accountId}: ${e.message}`));
 }
 
 async function queueSize() {
   const bus = getBus();
-  return bus ? bus.hlen(QUEUE_KEY) : 0;
+  return bus ? bus.hlen(QUEUE_KEY) : localQueue.size;
 }
 
 // Build the prepare_token: an HS256 JWT carrying the player's identity and selected
@@ -114,7 +186,7 @@ function buildPrepareToken(account, matchId, team = 0, mode = null) {
     region: acc.region || '',
     role: acc.role || 0,
     mid: matchId,
-    map_id: (mode && mode.map_id) || 1,
+    map_id: (mode && sceneOf(mode).map_id) || 1,
     game_mode: effectiveGameMode,
     match_mode: (mode && mode.match_mode != null) ? Number(mode.match_mode) : 1,
     // team: the custom-room team the host arranged (group_id 1 or 2). 0 = "server chooses" — the
@@ -260,15 +332,17 @@ function teamsFor(entries) {
   return teams;
 }
 
-async function formMatch(entries) {
-  if (!entries.length) return;
+async function formMatch(queued) {
   const bus = getBus();
+  // Claim each player. Someone who pressed Cancel a moment ago is no longer in the queue.
+  const claimed = await Promise.all(queued.map((e) => bus.hdel(QUEUE_KEY, e.accountId)));
+  const entries = queued.filter((_, i) => claimed[i] === 1);
+  if (!entries.length) return;
   const matchId = await bus.incr(SEQ_KEY);
   const mode = entries[0].mode;
   const serverAddr = fleet.pickServer() || staticAddr();
   const secret = '00112233445566778899aabbccddeeff'; // hex; client does HexStringToByte()
   const ids = entries.map((e) => e.accountId);
-  await bus.hdel(QUEUE_KEY, ...ids); // claim: remove from the shared queue so no other tick re-forms
   // The settlement worker reads this to apply mode-specific rewards (ranked BR
   // ranking_points, BO rating). Without it every match settled as "mode unknown".
   await bus.setKey(`match:${matchId}:mode`, JSON.stringify({
@@ -291,8 +365,8 @@ async function formMatch(entries) {
       secret,
       prepare_token: prepareToken,
       sleep_ms: 1,
-      map_id: mode.map_id,
-      game_mode: mode.game_mode,
+      map_id: sceneOf(mode).map_id,
+      game_mode: sceneOf(mode).game_mode,
       match_mode: (mode.match_mode || 6),
       difficulty: mode.difficulty || 0,
       use_cache: false,
@@ -310,10 +384,10 @@ async function formMatch(entries) {
 
 // nextMatchId mints a globally-unique, restart-safe match id (shared counter with the
 // matchmaker, so room matches and queued matches never collide).
-async function nextMatchId() { const bus = getBus(); return bus ? bus.incr(SEQ_KEY) : 0; }
+async function nextMatchId() { const bus = getBus(); return bus ? bus.incr(SEQ_KEY) : ++localMatchSeq; }
 
 // buildPrepareToken / staticAddr / nextMatchId are exported so the custom-room START handoff
 // (src/tcp/handlers/RoomStart.js) reuses the SAME match machinery (token + fleet addr + id) the
 // matchmaker uses — it just pushes the SussNtf under the ROOM protocol to the room's members
 // instead of pulling from the shared queue.
-module.exports = { enqueue, cancel, queueSize, startService, stopService, buildPrepareToken, staticAddr, nextMatchId };
+module.exports = { sceneOf, enqueue, cancel, queueSize, startService, stopService, buildPrepareToken, staticAddr, nextMatchId };

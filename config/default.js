@@ -1,6 +1,8 @@
 // Small env helpers for the auth-gate knobs below.
+const { getTunnels, normalizeUrl } = require('./tunnels');
 const _bool = (v, d) => (v == null || v === '' ? d : (v === '1' || String(v).toLowerCase() === 'true'));
 const _list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+const _tunnels = getTunnels();
 
 module.exports = {
   port: 3000,
@@ -38,7 +40,7 @@ module.exports = {
     //   'base64' -> body is a base64 string of the ciphertext
     bodyEncoding: process.env.BODY_ENCODING || 'raw',
     // Public URL handed back to the client in login responses (server_url etc.).
-    serverUrl: process.env.SERVER_URL || '',
+    serverUrl: process.env.SERVER_URL || normalizeUrl(_tunnels.main, false) || '',
     // Realtime endpoints the client connects to AFTER GetLoginData (read from
     // LoginRes). Leave host empty to derive it from the incoming request host.
     // Point these at your TCP game/chat/notification servers when available.
@@ -63,7 +65,8 @@ module.exports = {
   },
   // --- infra migration (Phase 0+) -------------------------------------------
   // Redis event bus (Streams + PubSub); consumed by the bus client in src/bus.
-  redis: { url: process.env.REDIS_URL || 'redis://127.0.0.1:6379' },
+  // Empty when REDIS_URL is unset so optional-bus services run locally without crashing.
+  redis: { url: process.env.REDIS_URL || '' },
   // PostgreSQL (Phase 1+). Empty keeps the SQLite path (db.file) in use.
   postgres: { url: process.env.DATABASE_URL || process.env.DB_URL || '' },
   // --- auth / login hardening ----------------------------------------------
@@ -97,20 +100,14 @@ module.exports = {
     enforceBans: _bool(process.env.AUTH_ENFORCE_BANS, true),
   },
   // Per-module public domains: routed by the edge proxy and handed to the client
-  // (server_url / GetLoginData / match handoff). Driven by BASE_DOMAIN or explicit overrides.
+  // (server_url / GetLoginData / match handoff). Empty => derive from request host.
   domains: {
-    base: process.env.BASE_DOMAIN || '',
-    live: process.env.LIVE_DOMAIN || (process.env.BASE_DOMAIN ? `live.${process.env.BASE_DOMAIN}` : ''),
-    login: process.env.LOGIN_DOMAIN || (process.env.BASE_DOMAIN ? `login.${process.env.BASE_DOMAIN}` : ''),
-    main: process.env.MAIN_DOMAIN || (process.env.BASE_DOMAIN ? `main.${process.env.BASE_DOMAIN}` : ''),
-    admin: process.env.ADMIN_DOMAIN || (process.env.BASE_DOMAIN ? `admin.${process.env.BASE_DOMAIN}` : ''),
-    cdn: process.env.CDN_DOMAIN || (process.env.BASE_DOMAIN ? `cdn.${process.env.BASE_DOMAIN}` : ''),
-    auth: process.env.AUTH_DOMAIN || (process.env.BASE_DOMAIN ? `auth.${process.env.BASE_DOMAIN}` : ''),
-    hub: process.env.HUB_DOMAIN || (process.env.BASE_DOMAIN ? `hub.${process.env.BASE_DOMAIN}` : ''),
-    download: process.env.DOWNLOAD_DOMAIN || (process.env.BASE_DOMAIN ? `download.${process.env.BASE_DOMAIN}` : ''),
-    tcp: process.env.TCP_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `connectnow.${process.env.BASE_DOMAIN}` : ''),
-    chat: process.env.CHAT_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `chat.${process.env.BASE_DOMAIN}` : ''),
-    match: process.env.MATCH_PUBLIC_HOST || (process.env.BASE_DOMAIN ? `testconnectnow.${process.env.BASE_DOMAIN}` : '')
+    live: process.env.LIVE_DOMAIN || _tunnels.live || '',
+    login: process.env.LOGIN_DOMAIN || _tunnels.login || '',
+    main: process.env.MAIN_DOMAIN || _tunnels.main || '',
+    tcp: process.env.TCP_PUBLIC_HOST || _tunnels.tcp || _tunnels.public_ip || '',
+    chat: process.env.CHAT_PUBLIC_HOST || _tunnels.chat || _tunnels.public_ip || '',
+    match: process.env.MATCH_PUBLIC_HOST || _tunnels.match || _tunnels.public_ip || ''
   },
   // This process/instance id — presence keys, bus consumer names, match allocation.
   nodeId: process.env.NODE_ID || require('os').hostname()

@@ -1,5 +1,7 @@
 'use strict';
 
+const { changeBalance } = require('./wallet');
+
 function createRedeemRepoPg({ pool, schema }) {
   const CODES_TABLE = `${schema}.redeem_codes`;
   const HISTORY_TABLE = `${schema}.redeem_history`;
@@ -109,46 +111,25 @@ function createRedeemRepoPg({ pool, schema }) {
       const rType = String(codeDoc.reward_type || '').toLowerCase();
       const amount = Number(codeDoc.reward_amount) || 1;
 
-      try {
-        if (rType === 'diamonds' || rType === 'gems') {
-          await client.query(
-            `UPDATE public.accounts
-             SET state = jsonb_set(
-               jsonb_set(
-                 COALESCE(state, '{}'::jsonb),
-                 '{gems}',
-                 to_jsonb(COALESCE((state->>'gems')::int, 0) + $1)
-               ),
-               '{wallet,gems}',
-               to_jsonb(COALESCE((state->'wallet'->>'gems')::int, 0) + $1)
-             )
-             WHERE open_id = $2 OR account_id = $3`,
-            [amount, openId, Number(uid)]
-          );
-        } else if (rType === 'coins' || rType === 'gold') {
-          await client.query(
-            `UPDATE public.accounts
-             SET state = jsonb_set(
-               jsonb_set(
-                 COALESCE(state, '{}'::jsonb),
-                 '{coins}',
-                 to_jsonb(COALESCE((state->>'coins')::int, 0) + $1)
-               ),
-               '{wallet,coins}',
-               to_jsonb(COALESCE((state->'wallet'->>'coins')::int, 0) + $1)
-             )
-             WHERE open_id = $2 OR account_id = $3`,
-            [amount, openId, Number(uid)]
-          );
-        } else if (rType === 'vip' || rType === 'streamer') {
-          const roleBit = rType === 'streamer' ? 4 : 2; // GM=1, VIP=2, STREAMER=4
-          await client.query(
-            `UPDATE ${schema}.guests SET game_role = COALESCE(game_role, 0) | $1 WHERE open_id = $2`,
-            [roleBit, openId]
-          );
-        }
-      } catch (applyErr) {
-        // If public.accounts is not yet initialized for this player, it will be awarded on first game login
+      let applied;
+      if (rType === 'diamonds' || rType === 'gems') {
+        applied = await changeBalance(client, { openId, uid, field: 'gems', amount });
+      } else if (rType === 'coins' || rType === 'gold') {
+        applied = await changeBalance(client, { openId, uid, field: 'coins', amount });
+      } else if (rType === 'vip' || rType === 'streamer') {
+        const roleBit = rType === 'streamer' ? 4 : 2; // GM=1, VIP=2, STREAMER=4
+        ({ rowCount: applied } = await client.query(
+          `UPDATE ${schema}.guests SET game_role = COALESCE(game_role, 0) | $1::int WHERE open_id = $2`,
+          [roleBit, openId]
+        ));
+      } else {
+        await client.query('ROLLBACK');
+        return { success: false, reason: 'UNSUPPORTED_REWARD', message: 'This reward type cannot be delivered automatically' };
+      }
+      if (applied !== 1) {
+        // Undo the claim so the code is not burned without a reward.
+        await client.query('ROLLBACK');
+        return { success: false, reason: 'NO_GAME_ACCOUNT', message: 'Enter the game once with this account, then redeem the code again' };
       }
 
       await client.query('COMMIT');
@@ -191,7 +172,29 @@ function createRedeemRepoPg({ pool, schema }) {
     return rows;
   }
 
+  async function setActive(code, isActive) {
+    const { rowCount } = await pool.query(`UPDATE ${CODES_TABLE} SET is_active = $1 WHERE code = $2`, [isActive === true, code]);
+    return rowCount;
+  }
+
+  async function deleteCode(code) {
+    const { rowCount } = await pool.query(`DELETE FROM ${CODES_TABLE} WHERE code = $1`, [code]);
+    return rowCount;
+  }
+
+  async function listRedemptions({ limit = 50, offset = 0 } = {}) {
+    const { rows } = await pool.query(
+      `SELECT id, code, open_id, uid, reward_type, reward_amount, ip, redeemed_at
+         FROM ${HISTORY_TABLE} ORDER BY redeemed_at DESC LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    return rows;
+  }
+
   return {
+    setActive,
+    deleteCode,
+    listRedemptions,
     createCode,
     getCode,
     redeemCode,

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"libmadoka/match-server/packet"
@@ -20,6 +21,8 @@ const (
 	rudpRTO        = 250 * time.Millisecond
 	rudpTick       = 50 * time.Millisecond
 	rudpMaxRetries = 8
+	rudpSlowRTO    = 2 * time.Second // after rudpMaxRetries
+	rudpMaxPending = 2048
 )
 
 type ackMessage struct {
@@ -38,7 +41,8 @@ type Writer struct {
 	key  []byte
 	ch   chan outItem
 	acks chan ackMessage // client ACKs (seq + ackBits) routed here from the receive loop; drained by run()
-	done chan struct{}    // closed by stop(): run() exits, abandoning the (dead) transport
+	once sync.Once
+	done chan struct{} // closed by stop(): run() exits, abandoning the (dead) transport
 
 	// Owned SOLELY by run(): the reliable sequence counter (shared by hello + reliable data),
 	// the send_option=2 data order counter, and the un-ACKed reliable-send buffer. No mutex —
@@ -74,6 +78,16 @@ type outItem struct {
 	pkt   *packet.Packet
 	raw   []byte
 	label string
+
+	resume *resumeTo
+}
+
+// resumeTo moves a Writer to the new address of a client that lost its network (cmd 5).
+type resumeTo struct {
+	conn     *net.UDPConn
+	addr     *net.UDPAddr
+	key      string // the session key the client named
+	required uint16 // next data order expected from the client
 }
 
 // newWriter starts a Writer and its run() goroutine for the given remote.
@@ -139,6 +153,10 @@ func (w *Writer) run() {
 // emit frames + sends one queued item, stamping seq/order for reliable packets and buffering
 // ordered reliable data (so=2) for retransmit until the client ACKs its seq.
 func (w *Writer) emit(it outItem) {
+	if r := it.resume; r != nil {
+		w.resume(r)
+		return
+	}
 	if it.pkt == nil { // pre-encoded (ack): emit verbatim
 		if it.raw != nil {
 			if _, err := w.conn.WriteToUDP(it.raw, w.addr); err != nil {
@@ -187,11 +205,38 @@ func (w *Writer) emit(it outItem) {
 	}
 }
 
+// resume continues the same reliable stream towards a new address: greet the client with the state of
+// both directions, then resend all it has not confirmed. The counters go on, because the client keeps
+// its own, and a gap in the order ids would block everything after it.
+func (w *Writer) resume(r *resumeTo) {
+	w.conn, w.addr = r.conn, r.addr
+	next := w.order
+	for _, p := range w.pending {
+		if int16(p.order-next) < 0 {
+			next = p.order
+		}
+		p.retries, p.firstSent, p.deadline = 0, time.Now(), time.Now()
+	}
+	log.Printf("[mm-udp] resume %v: %d packet(s) to resend from order=%d, client order=%d", w.addr, len(w.pending), next, r.required)
+	w.emit(outItem{pkt: &packet.Packet{SendOption: packet.SendHello, Cmd: packet.CmdHello,
+		Payload: packet.BuildHelloRes(r.key, next, r.required, false)}})
+	w.retransmit(time.Now())
+}
+
 // retransmit resends every buffered reliable packet whose RTO has elapsed (same bytes/seq),
 // dropping any that exhausts rudpMaxRetries (the client is gone or will reconnect).
 func (w *Writer) retransmit(now time.Time) {
 	for seq, p := range w.pending {
 		if now.Before(p.deadline) {
+			continue
+		}
+		// A client without network for a moment comes back for these (see resume), so keep them for as
+		// long as its place in the match is kept, only less eagerly.
+		if p.retries >= rudpMaxRetries && now.Sub(p.firstSent) < reconnectGrace+disconnectTimeout && len(w.pending) < rudpMaxPending {
+			if _, err := w.conn.WriteToUDP(p.wire, w.addr); err != nil {
+				log.Printf("[mm-udp] retransmit err: %v", err)
+			}
+			p.deadline = now.Add(rudpSlowRTO)
 			continue
 		}
 		if p.retries >= rudpMaxRetries {
@@ -222,18 +267,17 @@ ack_bits_received=0x%08x
 
 // onAck routes a client ACK (of one of our reliable seqs + ackBits) to run().
 func (w *Writer) onAck(seq uint16, ackBits uint32) {
-	w.acks <- ackMessage{seq: seq, ackBits: ackBits}
+	select {
+	case w.acks <- ackMessage{seq: seq, ackBits: ackBits}:
+	case <-w.done:
+	}
 }
 
 // stop abandons this Writer's transport (used when a client's match connection is taken over by a
 // NEW UDP session after the scene-switch reconnect): run() exits and any pending retransmits to the
 // old address are dropped. Idempotent.
 func (w *Writer) stop() {
-	select {
-	case <-w.done:
-	default:
-		close(w.done)
-	}
+	w.once.Do(func() { close(w.done) })
 }
 
 // dumpPending returns a diagnostic summary of all currently un-ACKed reliable packets.
@@ -258,7 +302,7 @@ func (w *Writer) send(p *packet.Packet, label string) {
 		log.Printf("[REPLAY-BLOCK] cmd=%d client=%v reason=\"live gameplay client\"", p.Cmd, w.addr)
 		return
 	}
-	w.ch <- outItem{pkt: p, label: label}
+	w.queue(outItem{pkt: p, label: label})
 }
 
 // sendRaw queues a pre-encoded packet (e.g. an ack) to emit verbatim.
@@ -266,7 +310,18 @@ func (w *Writer) sendRaw(raw []byte) {
 	if w == nil || w.ch == nil {
 		return
 	}
-	w.ch <- outItem{raw: raw}
+	w.queue(outItem{raw: raw})
+}
+
+// resumeAt queues the move to a new address.
+func (w *Writer) resumeAt(r *resumeTo) { w.queue(outItem{resume: r}) }
+
+// queue never blocks on a stopped Writer: nobody reads its channel any more.
+func (w *Writer) queue(it outItem) {
+	select {
+	case w.ch <- it:
+	case <-w.done:
+	}
 }
 
 // frameVar encodes an unreliable VAR packet (send_option=4, plaintext, no seq/order) ONCE.

@@ -31,11 +31,12 @@ import (
 )
 
 const (
-	glooDataID   uint32 = 1201             // gloo-wall item DataID (equips SlotBuilding=13)
-	glooMaxHP    uint16 = 750              // fresh-wall HP (matches the client's spawn default)
-	glooCrackHP  uint16 = 250             // <=33% of 750 -> cracked state (from dump: LevelIceWall crackThreshold=0.33)
-	glooLifetime        = 60 * time.Second // hard force-break regardless of HP/state (official FF = 60 s)
-	glooWallCap         = 3               // max active walls per player (FIFO trim)
+	glooDataID    uint32 = 1201             // gloo-wall item DataID (equips SlotBuilding=13)
+	glooMaxHP     uint16 = 750              // fresh-wall HP (matches the client's spawn default)
+	glooCrackHP   uint16 = 250              // <=33% of 750 -> cracked state (from dump: LevelIceWall crackThreshold=0.33)
+	glooLifetime         = 60 * time.Second // hard force-break regardless of HP/state (official FF = 60 s)
+	glooHalfWidth        = 1.6              // metres from the middle that still stop a bot's bullet
+	glooWallCap          = 3                // max active walls per player (FIFO trim)
 
 	// Wall entity/game id band, DISJOINT from player (0x01xxxxxx) + bot (0x02xxxxxx) + the
 	// container id band. The wall's PRI RepID is the SAME value as its game id (see
@@ -243,6 +244,7 @@ func (s *session) handlePlaceIcewall(p *packet.Packet) {
 	//    registered under in MatchGame.m_ReplicationEntitis. Our cmd 900 crack-state stream is
 	//    keyed by that same id (w.repID == w.id), so it routes to the wall. Trailing byte 0 =
 	//    "not destroyed on spawn". No cmd 118 needed — the wall self-binds under its own id.
+	s.gloosPlaced++
 	id, repID := s.nextWall()
 	w := &iceWall{id: id, repID: repID, owner: s.entityID, pos: req.Pos, rot: req.Rot,
 		wallType: req.WallType, hp: glooMaxHP, state: wallIntact, placedAt: time.Now()}

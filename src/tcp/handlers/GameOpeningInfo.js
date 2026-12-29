@@ -11,6 +11,16 @@
  */
 
 const { EProtocol, EMatchmaking } = require('../protocol');
+const { getTunnels, normalizeUrl } = require('../../../config/tunnels');
+
+// The game draws this picture taller than the BR-Ranked card and lets its top 15% stick out above it.
+// That strip is transparent in our file. Clients cache pictures by URL: rename the file to change it.
+const BR_RANKED_IMAGE = '/assets/modes/br-ranked-v2.png';
+
+function brRankedImage() {
+  const cdn = normalizeUrl(getTunnels().cdn);
+  return cdn ? cdn + BR_RANKED_IMAGE : '';
+}
 
 const OPEN_MODES = [
   // 1. BATTLE ROYALE RANKED
@@ -29,14 +39,13 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    // sort_id 1 + tag 1: primary ranked slot (matches FF 1.70 BR-Ranked left slot
-    // and avoids two tag:1 cards colliding in the top ranked strip).
+    // Same display settings as CS-Ranked below (is_new, tag).
     sort_id: 1,
     visual_map: 'https://images.hdqwalls.com/download/garena-free-fire-2020-4k-rx-2048x2048.jpg',
     tag: 1,
     version: '',
     is_random: false,
-    match_mode_image: '',
+    match_mode_image: '', // set per request, see brRankedImage
     is_force_random: false,
     tips_parameter: '',
     is_live_open: true,
@@ -59,10 +68,9 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    // sort_id 2 + tag 2: secondary ranked card so it does not clash with BR-Ranked (tag 1).
     sort_id: 2,
     visual_map: 'https://images.hdqwalls.com/download/free-fire-max-fire-kickoff-4k-ko-2048x2048.jpg',
-    tag: 2,
+    tag: 1,
     version: '',
     is_random: false,
     match_mode_image: '',
@@ -87,7 +95,7 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    sort_id: 3,
+    sort_id: 4,
     visual_map: 'https://images.hdqwalls.com/download/garena-free-fire-character-4k-kq-2048x2048.jpg',
     tag: 0,
     version: '',
@@ -114,7 +122,9 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    sort_id: 4,
+    // First ordinary mode after the ranked ones: the menu sets the height of the BR-Ranked card from
+    // its "classic" card, which stays at a wrong default height while no classic mode fills it.
+    sort_id: 3,
     visual_map: 'https://images.hdqwalls.com/download/garena-free-fire-2020-4k-rx-2048x2048.jpg',
     tag: 0,
     version: '',
@@ -146,7 +156,7 @@ const OPEN_MODES = [
     tag: 0,
     version: '',
     is_random: false,
-    match_mode_image: '',
+    match_mode_image: 'https://images.hdqwalls.com/download/garena-free-fire-the-shooter-4k-6x-1920x1080.jpg',
     is_force_random: false,
     tips_parameter: '',
     is_live_open: true,
@@ -196,7 +206,7 @@ const OPEN_MODES = [
     level_visual_style: 0,
     difficulty: '1',
     weekday: '1;2;3;4;5;6;7',
-    sort_id: 7,
+    sort_id: 8,
     visual_map: '',
     tag: 0,
     version: '',
@@ -281,11 +291,20 @@ const RANKING_LEVEL_LIMITS = [
     normal_level: 1,
     guest_register_need_time: 0,
     normal_register_need_time: 0
+  },
+  {
+    match_mode: 1,
+    guest_level: 1,
+    normal_level: 1,
+    guest_register_need_time: 0,
+    normal_register_need_time: 0
   }
 ];
 
 function handler(reqObj, ctx) {
-  const modes = [...OPEN_MODES].sort((a, b) => a.sort_id - b.sort_id);
+  const modes = OPEN_MODES
+    .map((m) => (m.game_mode === 1 && m.match_mode === 2 ? { ...m, match_mode_image: brRankedImage() } : m))
+    .sort((a, b) => a.sort_id - b.sort_id);
   ctx.logger.info(
     `[tcp] GameOpeningInfo region="${reqObj.region || ''}" lang="${reqObj.language || ''}" ` +
     `-> ${modes.length} open mode(s)`

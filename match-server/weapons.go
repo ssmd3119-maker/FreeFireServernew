@@ -31,6 +31,7 @@ var weaponTableCSV []byte
 // the USP data row (id 3 -> ammo_clip_size 12, ammo_id 202).
 const (
 	wtColID         = 0  // id           (weapon id)
+	wtColType       = 14 // type         (4 = shotgun, and the healing pistol)
 	wtColClipSize   = 19 // ammo_clip_size (base loaded-magazine size = Runtime)
 	wtColAmmoID     = 22 // ammo_id      (kept for reference; weapon->ammo map is in purchase.go)
 	wtColAttachSlot = 23 // attachment_slot (`;`-list of the weapon's supported attachment slot indices)
@@ -2448,6 +2449,9 @@ func parseWeaponTable(b []byte) {
 			continue
 		}
 
+		if rec[wtColType] == "4" && id != healingPistol {
+			shotguns[id] = true
+		}
 		if clip, ok := parseU32(rec[wtColClipSize]); ok {
 			weaponClipSize[id] = clip
 		}

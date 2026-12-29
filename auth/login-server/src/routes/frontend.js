@@ -2,7 +2,8 @@ const fs = require("fs");
 const path = require("path");
 const express = require("express");
 const crypto = require("crypto");
-const { config, signState } = require("@auth/shared");
+const renderErrorPage = require("../views/error");
+const { config, signState, asyncHandler, createRateLimiter, validateAccessToken } = require("@auth/shared");
 
 const frontendCandidates = [
   path.resolve(__dirname, "..", "..", "frontend"),
@@ -101,13 +102,7 @@ function handleBlogCompletionReturn(req, res) {
   return res.redirect("/keys");
 }
 
-const BASE_DOMAIN = (process.env.BASE_DOMAIN || "zyron.site").trim().toLowerCase();
-const HUB_HOST = (process.env.HUB_DOMAIN || `hub.${BASE_DOMAIN}`).trim().toLowerCase();
-const DOWNLOAD_HOST = (process.env.DOWNLOAD_DOMAIN || `download.${BASE_DOMAIN}`).trim().toLowerCase();
-const AUTH_HOST = (process.env.AUTH_DOMAIN || `auth.${BASE_DOMAIN}`).trim().toLowerCase();
-const AUTH_LOGIN_HOST = (process.env.AUTH_LOGIN_DOMAIN || `m.${BASE_DOMAIN}`).trim().toLowerCase();
-
-module.exports = function registerFrontendRoutes(app) {
+module.exports = function registerFrontendRoutes(app, { guests } = {}) {
   // SEO Routes — domain-aware sitemap
   app.get("/robots.txt", (req, res) => {
     res.type("text/plain").sendFile(ROBOTS_PATH);
@@ -115,7 +110,7 @@ module.exports = function registerFrontendRoutes(app) {
   app.get("/sitemap.xml", (req, res) => {
     const host = getCleanHost(req);
     if (
-      host === HUB_HOST ||
+      host === "hub.zyron.site" ||
       host.startsWith("hub.")
     ) {
       return res.type("application/xml").sendFile(KYZE_SITEMAP_PATH);
@@ -145,9 +140,9 @@ module.exports = function registerFrontendRoutes(app) {
     const host = getCleanHost(req);
 
     // ==========================================
-    // [1] DOWNLOAD_DOMAIN
+    // [1] download.zyron.site
     // ==========================================
-    if (host === DOWNLOAD_HOST || host.startsWith("download.")) {
+    if (host === "download.zyron.site" || host.startsWith("download.")) {
       if (req.path.startsWith("/shop"))
         return res.sendFile(resolvePage(path.join(SHOP_DIR, "index.html")));
       if (req.path.startsWith("/reward"))
@@ -171,7 +166,7 @@ module.exports = function registerFrontendRoutes(app) {
       return express.static(DOWNLOAD_DIR)(req, res, next);
     }
 
-    if (host === HUB_HOST || host.startsWith("hub.")) {
+    if (host === "hub.zyron.site" || host.startsWith("hub.")) {
       if (req.path.startsWith("/shop")) {
         return res.sendFile(resolvePage(path.join(SHOP_DIR, "index.html")));
       }
@@ -211,11 +206,11 @@ module.exports = function registerFrontendRoutes(app) {
     }
 
     // ==========================================
-    // [3] AUTH_DOMAIN, login.* & AUTH_LOGIN_DOMAIN
+    // [3] auth.zyron.site, login.zyron.site & m.zyron.site
     // ==========================================
     if (
-      host === AUTH_HOST ||
-      host === AUTH_LOGIN_HOST ||
+      host === "auth.zyron.site" ||
+      host === "m.zyron.site" ||
       host.startsWith("auth.") ||
       host.startsWith("login.") ||
       host.startsWith("m.")
@@ -343,23 +338,27 @@ module.exports = function registerFrontendRoutes(app) {
     res.sendFile(resolvePage(path.join(REGISTER_DIR, "index.html")));
   });
   // Android App Key Login & Session Validation (AuthHandler)
-  app.post("/api/auth/login-key", express.json(), (req, res) => {
-    const token = crypto.randomBytes(24).toString("hex");
-    return res.status(200).json({
-      status: "success",
-      token: token,
-      message: "Login successful",
-    });
+  app.post("/api/auth/login-key", (req, res) => {
+    // Never checked the key and returned a token nothing accepts. Refuse instead.
+    return res.status(501).json({ status: "error", message: "Key login is not available. Sign in with your account." });
   });
 
-  app.post("/api/auth/validate", express.json(), (req, res) => {
-    return res.status(200).json({
-      status: "ok",
-      valid: true,
-    });
-  });
+  const validateLimit = createRateLimiter({ windowMs: 60_000, max: 60, blockMs: 60_000 });
+  app.post("/api/auth/validate", validateLimit, asyncHandler(async (req, res) => {
+    const bearer = (req.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    const body = req.body || {};
+    const result = await validateAccessToken(guests, String(body.token || body.access_token || bearer || ""));
+    return res.status(result.ok ? 200 : 401).json({ status: result.ok ? "ok" : "error", valid: result.ok });
+  }));
 
   // Discord OAuth initiation shortcut
+  app.use("/auth/discord", (req, res, next) => {
+    if (config.DISCORD_ENABLED) return next();
+    return res.status(503).type("html").send(renderErrorPage({
+      title: "Discord is not set up",
+      message: "This server has no Discord app configured yet. Ask an administrator for an access key.",
+    }));
+  });
   app.get("/auth/discord", (req, res) => {
     const authorizeUrl = buildDiscordAuthorizeUrl();
     res.redirect(authorizeUrl);

@@ -103,6 +103,12 @@ function handler(reqObj, ctx) {
   const desc = ROLE_DEBRIS[debrisId];
   const transId = n(req.trans_id, nowSecs());
 
+  // Levelling a character needs 0 fragments on this server, and the client still "buys" the missing 0
+  // universal fragments first. Nothing to sell, but it is not an error either.
+  if (!(n(req.cnt) > 0) && !(n(req.purchase_count) > 0)) {
+    return { data: changeData(transId, 0, 0, 0, 0, 0) };
+  }
+
   if (!desc) {
     return reject(account, ctx, transId, `unknown debris_id=${debrisId}`);
   }

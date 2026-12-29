@@ -39,7 +39,7 @@ async function main() {
 
   const app = createApp({ guests, accounts, pairings, keys, sessions, otpCodes, redeem, shop, storeHandle: handle });
 
-  const server = app.listen(config.LOGIN_PORT, () => {
+  const server = app.listen(config.LOGIN_PORT, config.HTTP_BIND_HOST, () => {
     logger.info(
       { service: SERVICE, port: config.LOGIN_PORT, callback: config.DISCORD_CALLBACK_PATH },
       'listening'

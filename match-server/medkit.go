@@ -19,6 +19,7 @@ import (
 // single owner of hp (Step 3b).
 const (
 	medkitData      = 102
+	startMedkits    = 10 // every life starts with this many
 	medkitSteps     = 75
 	medkitPerStep   = 1
 	medkitInterval  = 5 * time.Second / medkitSteps // per-HP spacing; medkitSteps of these == 5s total
@@ -92,10 +93,13 @@ func (s *session) handleUseInventory(p *packet.Packet) {
 		log.Printf("[mm-udp] cmd=113 use unknown uid=%d %x", req.Unique, p.Payload)
 		return
 	}
-	if it.count > 0 {
-		it.count-- // keep the item even at 0 (consumable UniqueID reuse)
-		s.clientUIDs[req.Unique] = it
+	if it.count == 0 {
+		log.Printf("[mm-udp] cmd=113 uid=%d data=%d: none left", req.Unique, it.data)
+		s.endHealChannel()
+		return
 	}
+	it.count-- // keep the item even at 0 (consumable UniqueID reuse)
+	s.clientUIDs[req.Unique] = it
 	data, remaining := it.data, it.count
 
 	log.Printf("[mm-udp] cmd=113 USE_INVENTORY uid=%d data=%d -> %d left", req.Unique, data, remaining)
@@ -104,6 +108,7 @@ func (s *session) handleUseInventory(p *packet.Packet) {
 	s.endHealChannel()
 
 	if data == medkitData {
+		s.medkitsUsed++
 		s.healActive = true
 		s.healStart = time.Now()
 		s.healApplied = 0

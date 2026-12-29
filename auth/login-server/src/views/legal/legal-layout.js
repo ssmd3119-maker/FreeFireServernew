@@ -26,7 +26,7 @@ function renderLegalLayout({
   prevDoc = null, // { title: string, href: string, label: string }
   nextDoc = null, // { title: string, href: string, label: string }
 }) {
-  const currentCanonicalUrl = `${config.homeUrl}${config.routes[activePage] || ""}`;
+  const currentCanonicalUrl = `${require("@auth/shared").config.PUBLIC_WEB_URL}${config.routes[activePage] || "/"}`;
 
   const navItems = [
     { key: "terms", label: "Terms of Service", href: config.routes.terms },

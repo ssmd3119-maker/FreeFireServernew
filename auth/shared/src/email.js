@@ -23,13 +23,6 @@ const EMAIL_FROM =
   process.env.EMAIL_FROM ||
   config.EMAIL_FROM ||
   "PROJECT KYZE <noreply@zyron.site>";
-const SUPPORT_EMAIL =
-  process.env.SUPPORT_EMAIL ||
-  config.SUPPORT_EMAIL ||
-  "support@zyron.site";
-const AUTH_URL = `https://${config.AUTH_DOMAIN || "auth.zyron.site"}`;
-const DOWNLOAD_URL = `https://${config.DOWNLOAD_DOMAIN || "download.zyron.site"}`;
-const CDN_URL = (config.PUBLIC_CDN_URL || "https://cdn.zyron.site").replace(/\/+$/, "");
 
 /**
  * Low-level Resend API sender
@@ -43,7 +36,7 @@ function sendEmail({ to, subject, html, text }) {
     const payload = JSON.stringify({
       from: EMAIL_FROM,
       to: Array.isArray(to) ? to : [to],
-      reply_to: SUPPORT_EMAIL,
+      reply_to: "support@zyron.site",
       subject,
       html,
       text: text || undefined,
@@ -167,8 +160,8 @@ function wrapTemplate({ title, badge = "SECURITY VERIFICATION", content }) {
                 <!-- Logo -->
                 <tr>
                   <td align="center" style="padding-bottom: 14px;">
-                    <a href="${AUTH_URL}" target="_blank" style="text-decoration: none; display: inline-block;">
-                      <img src="${CDN_URL}/assets/branding/logo.png" alt="KYZE" width="56" height="56" style="display: block; width: 56px; height: 56px; max-width: 56px; border: 0; outline: none; text-decoration: none; margin: 0 auto;" />
+                    <a href="https://auth.zyron.site" target="_blank" style="text-decoration: none; display: inline-block;">
+                      <img src="https://cdn.zyron.site/assets/branding/logo.png" alt="KYZE" width="56" height="56" style="display: block; width: 56px; height: 56px; max-width: 56px; border: 0; outline: none; text-decoration: none; margin: 0 auto;" />
                     </a>
                   </td>
                 </tr>
@@ -205,11 +198,11 @@ function wrapTemplate({ title, badge = "SECURITY VERIFICATION", content }) {
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
                 <tr>
                   <td align="center" style="padding-bottom: 14px;">
-                    <a href="${AUTH_URL}/login" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Sign In</a>
+                    <a href="https://auth.zyron.site/login" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Sign In</a>
                     <span class="em-footer-dot" style="color: #cbd5e1;">&bull;</span>
-                    <a href="${DOWNLOAD_URL}/" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Download Game</a>
+                    <a href="https://download.zyron.site/" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Download Game</a>
                     <span class="em-footer-dot" style="color: #cbd5e1;">&bull;</span>
-                    <a href="${AUTH_URL}/keys" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Access Keys</a>
+                    <a href="https://auth.zyron.site/keys" class="em-footer-link" style="color: #64748b; font-size: 12px; text-decoration: none; font-weight: 600; margin: 0 10px;">Access Keys</a>
                   </td>
                 </tr>
                 <tr>
@@ -309,7 +302,7 @@ async function sendWelcomeEmail({ to, username, uid }) {
     <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
       <tr>
         <td align="center">
-          <a href="${DOWNLOAD_URL}/" style="display: inline-block; background: #00f8b9; color: #0f172a; font-size: 14px; font-weight: 800; text-decoration: none; padding: 14px 32px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.5px; box-shadow: 0 8px 20px rgba(0, 248, 185, 0.3);">
+          <a href="https://download.zyron.site/" style="display: inline-block; background: #00f8b9; color: #0f172a; font-size: 14px; font-weight: 800; text-decoration: none; padding: 14px 32px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.5px; box-shadow: 0 8px 20px rgba(0, 248, 185, 0.3);">
             Download Game Client
           </a>
         </td>
@@ -321,7 +314,7 @@ async function sendWelcomeEmail({ to, username, uid }) {
     to,
     subject: `Welcome to Project KYZE - Account Activated (UID: ${uid})`,
     html: wrapTemplate({ title: 'Welcome to KYZE', badge: 'ACCOUNT ACTIVATED', content }),
-    text: `Welcome to Project KYZE, ${username}!\nYour in-game UID is: ${uid}\nDownload the client: ${DOWNLOAD_URL}/`,
+    text: `Welcome to Project KYZE, ${username}!\nYour in-game UID is: ${uid}\nDownload the client: https://download.zyron.site/`,
   });
 }
 

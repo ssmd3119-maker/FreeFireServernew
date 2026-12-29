@@ -52,7 +52,11 @@ func (m *Match) matchEnd() {
 		if p.team == m.winnerTeam {
 			rank, result = 1, "WIN"
 		}
-		p.sendDataLog(packet.CmdMatchEnd, message.MatchEnd(rank),
+		endType := message.MatchEndCSSOTeamEliminate
+		if m.isBR() {
+			rank, endType = uint16(m.brPlacement(p)), message.MatchEndPlayerDead
+		}
+		p.sendDataLog(packet.CmdMatchEnd, message.MatchEnd(endType, rank),
 			fmt.Sprintf("cmd=103 MatchEnd rank=%d %s ent=%#x final=%d-%d",
 				rank, result, p.entityID, m.teamScore[0], m.teamScore[1]))
 	}

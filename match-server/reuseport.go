@@ -38,7 +38,7 @@ func listenUDPMulti(addr string, n int) ([]*net.UDPConn, error) {
 	conns := make([]*net.UDPConn, 0, n*2)
 
 	type bindTarget struct {
-		net string
+		net     string
 		address string
 	}
 	var targets []bindTarget

@@ -92,8 +92,8 @@ type wireShopItem struct {
 	Filter     byte   `json:"filter"`
 	Limitation byte   `json:"limitation"`
 	Bonus      bool   `json:"bonus"`
-	Ammo       uint32 `json:"ammo"`       // weapon ammo DataID (0 for non-weapons)
-	SlotKind   string `json:"slot_kind"`  // loadout placement class (see message.ShopItem.SlotKind)
+	Ammo       uint32 `json:"ammo"`      // weapon ammo DataID (0 for non-weapons)
+	SlotKind   string `json:"slot_kind"` // loadout placement class (see message.ShopItem.SlotKind)
 }
 
 // wireEvents overrides the CS economy event bonuses. Absent (nil) keeps the economy.go consts.

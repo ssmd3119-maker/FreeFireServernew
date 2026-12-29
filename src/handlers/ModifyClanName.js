@@ -17,6 +17,8 @@ async function handleModifyClanName(reqObj, ctx) {
   if (!clanId || !name) return {};
 
   try {
+    const clan = await getRepo().getClanById(clanId);
+    if (!clan || Number(clan.owner_id) !== Number(account.uid)) { ctx.ret = 37; return {}; }
     if (getRepo().updateClanName) await getRepo().updateClanName(clanId, name);
   } catch (e) {
     ctx.logger.warn(`[ModifyClanName] relational update failed clan=${clanId}: ${e.message}`);

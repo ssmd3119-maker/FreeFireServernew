@@ -7,22 +7,11 @@
  */
 'use strict';
 
+const events = require('../events');
+
 function handleGetActivityDesc(reqObj, ctx) {
   const response = {
-    activity_descs: [
-      {
-        activity_id: 1,
-        group_id: 1,
-        act_title: 'Welcome Event',
-        act_text: 'Earn exclusive rewards for joining the server!',
-        image_url: '',
-        image_url_for_lobby: '',
-        activity_type: 1,
-        sort_id: 1,
-        start_time: 1731000000,
-        end_time: 1762536000
-      }
-    ],
+    activity_descs: events.activityDescs(),
 
     activity_festivals: [
       {

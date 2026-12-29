@@ -34,6 +34,7 @@ const { getRepo } = require('../db/repo');
 const { getBus } = require('../bus/instance');
 const { decode: decodeBus } = require('../bus/proto');
 const { lookup } = require('../protocol/protos');
+const { state: brState } = require('../handlers/_brRanking');
 const {
   CMD,
   INIT_ACK,
@@ -66,6 +67,7 @@ const CHANNEL_TYPE = Object.freeze({
 
 const MAX_TEXT = 256;
 const HISTORY_LIMIT = 50;
+const MAX_HISTORY_CHANNELS = 2000;
 const LOCAL_PUBLISH_TTL_MS = 5000;
 
 // World channel: 0 is the client's bootstrap/request value.
@@ -197,9 +199,9 @@ function removeFromChannel(uid, key) {
   if (s) s.channels.delete(key);
 }
 
-function removeFromAll(uid) {
-  const s = sessions.get(uid);
-  if (!s) return;
+// Takes the session itself: a late close of an old socket must not remove the new one.
+function removeFromAll(s) {
+  const uid = uidOf(s.account.uid);
   for (const key of [...s.channels]) removeFromChannel(uid, key);
 }
 
@@ -210,6 +212,9 @@ function rememberMessage(key, payload) {
     list = [];
     history.set(key, list);
   }
+  history.delete(key); // re-insert: the map keeps the most recently used channel last
+  history.set(key, list);
+  if (history.size > MAX_HISTORY_CHANNELS) history.delete(history.keys().next().value);
   list.push(Buffer.from(payload));
   if (list.length > HISTORY_LIMIT) list.splice(0, list.length - HISTORY_LIMIT);
 }
@@ -260,12 +265,13 @@ function sendNotify(socket, accountId, protocol, ret, cmd, content) {
 }
 
 function profileFor(account) {
+  const sel = account.selected_items || {};
   return {
     nickname: account.nickname || 'Player',
-    head_pic: asNumber(account.avatar_id || account.head_pic),
-    banner_id: asNumber(account.banner_id),
-    rank: asNumber(account.rank, 1),
-    pin_id: asNumber(account.pin_id),
+    head_pic: asNumber(sel.head_pic || account.head_pic, 902000074) || 902000074,
+    banner_id: asNumber(sel.banner_id || account.banner_id, 901000029) || 901000029,
+    rank: brState(account).rank,
+    pin_id: asNumber(sel.pin_id || account.pin_id),
     role: asNumber(account.role),
   };
 }
@@ -438,17 +444,24 @@ function sendWorldInfo(sender, clientChannelId) {
   );
 }
 
+// In a private chat each side sees the other player as the channel id.
+function whisperFor(uid, payload) {
+  const req = decode('tcp.TextMsgReq', payload);
+  if (uidOf(req.sender_id) === uid) return payload;
+  return encode('tcp.TextMsgReq', { ...req, channel_id: uidOf(req.sender_id) });
+}
+
 function replayHistory(sender, key) {
   const list = history.get(key);
   if (!list?.length) return;
 
-  for (const payload of list) {
-    deliverPayloadToUid(sender.account.uid, payload);
-  }
+  const uid = uidOf(sender.account.uid);
+  for (const payload of list) deliverPayloadToUid(uid, key.startsWith('whisper:') ? whisperFor(uid, payload) : payload);
 }
 
 async function joinChannel(sender, req) {
   const uid = uidOf(sender.account.uid);
+  req.sender_id = uid;
 
   if (isWorldChannel(req)) {
     addToChannel(uid, WORLD_CHANNEL_KEY);
@@ -481,6 +494,12 @@ async function joinChannel(sender, req) {
     return;
   }
 
+  if (!mayUse(sender, req)) {
+    logger.warn(`[chat] uid=${uid} is not a member of ${key}`);
+    sendJoinAck(sender);
+    return;
+  }
+
   addToChannel(uid, key);
   sendJoinAck(sender);
   replayHistory(sender, key);
@@ -491,8 +510,15 @@ async function joinChannel(sender, req) {
   );
 }
 
+// Clan chat is only for the members of that clan.
+function mayUse(sender, req) {
+  if (asNumber(req.channel_type) !== CHANNEL_TYPE.CLAN) return true;
+  return asNumber(req.channel_id || req.group_id) === asNumber(sender.account.clan_id, -1);
+}
+
 function leaveChannel(sender, req) {
   const uid = uidOf(sender.account.uid);
+  req.sender_id = uid;
   const key = isWorldChannel(req) ? WORLD_CHANNEL_KEY : canonicalChannel(req);
 
   if (key) removeFromChannel(uid, key);
@@ -603,6 +629,11 @@ async function sendText(sender, req) {
       `[chat] TEXT rejected: no canonical channel uid=${uid} ` +
       `type=${type} id=${asNumber(req.channel_id)} group=${asNumber(req.group_id)}`
     );
+    return;
+  }
+
+  if (!mayUse(sender, req)) {
+    logger.warn(`[chat] TEXT rejected: uid=${uid} is not a member of ${key}`);
     return;
   }
 
@@ -729,6 +760,17 @@ function startBusSubscription() {
     return;
   }
 
+  // Name, picture, rank and clan in the chat follow every change of the account.
+  bus.subscribePS('player.updated', async (env) => {
+    const s = sessions.get(uidOf(decodeBus('PlayerUpdated', env.payload).account_id));
+    if (!s) return;
+    const before = asNumber(s.account.clan_id);
+    const fresh = await getRepo().getById(uidOf(s.account.uid));
+    if (!fresh) return;
+    s.account = fresh;
+    if (before && before !== asNumber(fresh.clan_id)) removeFromChannel(uidOf(fresh.uid), `clan:${before}`);
+  });
+
   bus.subscribePS('chat.push', (env) => {
     try {
       const msg = decodeBus('GatewayPush', env.payload);
@@ -834,7 +876,9 @@ function createChatServer() {
               } catch (_) {}
             }
 
-            if (state) removeFromAll(uidOf(state.account.uid));
+            if (socket.destroyed) return; // closed while the token was checked
+            if (previous) removeFromAll(previous);
+            if (state && state !== previous) removeFromAll(state);
 
             state = {
               socket,
@@ -883,9 +927,8 @@ function createChatServer() {
     socket.on('close', () => {
       if (state) {
         const uid = uidOf(state.account.uid);
-        removeFromAll(uid);
-
         if (sessions.get(uid)?.socket === socket) {
+          removeFromAll(state);
           sessions.delete(uid);
         }
       }

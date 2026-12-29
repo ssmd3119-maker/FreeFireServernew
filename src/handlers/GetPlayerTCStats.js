@@ -15,9 +15,19 @@ async function handler(req, ctx) {
 
   const gameMode = Number(req && req.game_mode || 15);
   const matchMode = Number(req && req.match_mode || 6);
-  const isBO = (gameMode === 15 && matchMode === 6) || (gameMode === 1 && matchMode === 2);
-  if (!isBO) {
-    return { cs_stats: { account_id: id, games_played: 0, wins: 0, kills: 0, detailed_stats: {} } };
+  if (gameMode !== 15 || matchMode !== 6) {
+    let r = {};
+    try {
+      r = await getRepo().getModeStats(id, gameMode, 0);
+    } catch (e) {
+      ctx.logger.warn(`[GetPlayerTCStats] uid=${id}: ${e.message}`);
+    }
+    return {
+      cs_stats: {
+        account_id: id, games_played: r.games || 0, wins: r.wins || 0, kills: r.kills || 0,
+        detailed_stats: { damage: r.damage || 0, deaths: r.deaths || 0 }
+      }
+    };
   }
 
   const s = normalize(target);

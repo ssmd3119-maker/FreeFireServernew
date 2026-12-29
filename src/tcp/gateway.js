@@ -26,6 +26,7 @@ const matchmaker = require('./matchmaker');
 const rooms = require('./rooms');
 const groups = require('./groups');
 const Channel = require('./handlers/Channel');
+const presence = require('./presence');
 const { getBus } = require('../bus/instance');
 const { Bus } = require('../bus');
 
@@ -41,13 +42,15 @@ const PRESENCE_TTL_SEC = 45;
 const PRESENCE_REFRESH_MS = 20000;
 const DISCONNECT_GRACE_MS = 1800000; // 30m grace period (preserves lobby teams during matches)
 
+const OFFLINE_AFTER_MS = 10000; // a phone that switches network reconnects within this time
+
 function markOnline(uid) {
   const bus = getBus();
-  if (bus) bus.setPresence(uid, PRESENCE_TTL_SEC).catch((e) => logger.warn(`[tcp] presence set uid=${uid}: ${e.message}`));
+  if (bus) bus.setPresence(uid, PRESENCE_TTL_SEC).then(() => presence.changed(uid, module.exports)).catch((e) => logger.warn(`[tcp] presence set uid=${uid}: ${e.message}`));
 }
 function markOffline(uid) {
   const bus = getBus();
-  if (bus) bus.clearPresence(uid).catch((e) => logger.warn(`[tcp] presence clear uid=${uid}: ${e.message}`));
+  if (bus) bus.clearPresence(uid).then(() => presence.changed(uid, module.exports)).catch((e) => logger.warn(`[tcp] presence clear uid=${uid}: ${e.message}`));
 }
 
 // True if `account` is banned per the game store's flag or the auth store
@@ -55,24 +58,11 @@ function markOffline(uid) {
 // config.auth.enforceBans.
 async function isBanned(account) {
   if (!config.auth || !config.auth.enforceBans || !account) return false;
-  if (account.banned === true) {
-    const reason = String(account.ban_reason_detail || account.ban_reason || '');
-    if (reason.includes('TELEPORT_HACK') || reason.includes('SPEED_HACK') || reason.includes('anticheat') || reason.includes('teleport')) {
-      account.banned = false;
-      return false;
-    }
-    return true;
-  }
+  if (account.banned === true) return true;
   if (!authStore.isEnabled() || !account.open_id) return false;
   try {
     const a = await authStore.accountByOpenId(account.open_id);
-    if (a && (a.banned === true || a.authorized === false)) {
-      const reason = String(a.ban_reason || '');
-      if (reason.includes('TELEPORT_HACK') || reason.includes('SPEED_HACK') || reason.includes('anticheat') || reason.includes('teleport')) {
-        return false;
-      }
-      return true;
-    }
+    if (a && (a.banned === true || a.authorized === false)) return true;
     return false;
   } catch (e) {
     logger.warn(`[tcp] ban check uid=${account.uid}: ${e.message}`);
@@ -164,6 +154,12 @@ function handleConnection(socket) {
         activeSession.disconnectedAt = Date.now();
 
         logger.info(`[tcp] connection lost uid=${entry.account.uid} (${peer}), entering ${DISCONNECT_GRACE_MS / 1000}s grace period`);
+
+        // Friends see the player go offline soon; the team and the queue place are kept much longer.
+        const lostAt = activeSession.disconnectedAt;
+        setTimeout(() => {
+          if (activeSession.state === 'CONNECTION_LOST' && activeSession.disconnectedAt === lostAt) markOffline(entry.account.uid);
+        }, OFFLINE_AFTER_MS).unref();
 
         activeSession.graceTimer = setTimeout(() => {
           const current = sessions.get(entry.account.uid);
@@ -298,6 +294,8 @@ async function handleFrame(socket, f, entry, peer) {
       logger.warn(`[gateway] group resync on auth uid=${account.uid} failed: ${e.message}`);
     }
 
+    if (masterSession.pending) setTimeout(() => deliverPending(account.uid), 1500).unref();
+
     if (isReconnect) {
       logger.info(`[tcp] reconnected uid=${account.uid} (downtime ${downtimeSec}s) (${peer})`);
       discordLogger.logPlayerReconnect(account.uid, account.nickname || 'Unknown', downtimeSec);
@@ -317,7 +315,8 @@ async function handleFrame(socket, f, entry, peer) {
   entry.lastSeen = Date.now();
   // f.payload is a view into the recv buffer; copy so async dispatch is safe.
   const payload = f.payload ? Buffer.from(f.payload) : null;
-  handleApp(socket, entry, f.cmd, payload).catch(
+  // Awaited: the messages of one client are handled in the order they were sent.
+  await handleApp(socket, entry, f.cmd, payload).catch(
     (err) => logger.error(`[tcp] ${peer}: app handling failed: ${err.stack || err}`));
 }
 
@@ -418,6 +417,13 @@ async function handleApp(socket, entry, protocol, payload) {
       const dbgMembers = result.resObj.members.map((m) => `uid=${m.account_id} role=${m.role} ready=${m.ready}`);
       logger.info(`[tcp][GROUP_DEBUG] uid=${entry.account.uid} REQ subcmd=${subcmd} -> RES cmd=${resCmd} members=[${dbgMembers.join(', ')}]`);
     }
+  }
+
+  // Joining or leaving a team or a room changes what friends see.
+  if (protocol === 5 || protocol === 14) {
+    const team = groups.getGroupForAccount(entry.account.uid);
+    presence.changed(entry.account.uid, module.exports);
+    for (const m of (team && team.members) || []) presence.changed(m.account.uid || m.account.account_id, module.exports);
   }
 
   logger.info(`[tcp] uid=${entry.account.uid} -> ${result.resType || 'MessageNotify'} ` +
@@ -522,6 +528,36 @@ function kick(accountId, reasonPayload) {
   return true;
 }
 
+/** A live socket right now (isOnline also counts players inside the reconnect grace period). */
+function isConnected(accountId) {
+  const entry = getSession(accountId);
+  return !!entry && entry.state !== 'CONNECTION_LOST';
+}
+
+// Pushes that a player must not miss are kept while the connection is down (the lobby socket often drops
+// during a match) and delivered on reconnect.
+const KEEP_FOR_RECONNECT = new Set([4]); // STATS: the match result
+function deliverPending(uid) {
+  const entry = getSession(uid);
+  if (!entry || !entry.pending) return;
+  const list = entry.pending;
+  entry.pending = null;
+  for (const p of list) notifyRaw(uid, p.protocol, p.cmd, p.content);
+  logger.info(`[tcp] delivered ${list.length} kept push(es) uid=${uid}`);
+}
+
+// The wallet shown in the lobby follows every change of coins or diamonds: match rewards, admin edits,
+// web shop, redeem codes, mail.
+function pushWallet(uid, account) {
+  notify(uid, 8, 2, 'tcp.InventoryWalletUpdateNtf', { // INVENTORY / MONEY_UPDATE_NTF
+    coins: Math.max(0, Number(account.coins) || 0),
+    gems: Math.max(0, Number(account.gems) || 0)
+  });
+}
+
+/** What teammates see of a player in the lobby, as text to compare. */
+const lookOf = (account) => JSON.stringify({ ...groups.buildGroupMemberInfo(account, 0, false), join_time: 0 });
+
 function isOnline(accountId) { return !!getSession(accountId); }
 function onlineCount() { return sessions.size; }
 
@@ -555,13 +591,7 @@ function startBanWatcher() {
         }
 
         if (isBanned) {
-          const isFalsePositive = banReason && (
-            banReason.includes('TELEPORT_HACK') ||
-            banReason.includes('SPEED_HACK') ||
-            banReason.includes('anticheat') ||
-            banReason.includes('teleport')
-          );
-          if (isFalsePositive || (fresh.unban_time && Number(fresh.unban_time) > 0 && Number(fresh.unban_time) <= now)) {
+          if (fresh.unban_time && Number(fresh.unban_time) > 0 && Number(fresh.unban_time) <= now) {
             fresh.banned = false;
             fresh.ban_reason = 0;
             fresh.ban_reason_detail = '';
@@ -614,7 +644,7 @@ function startPresenceHeartbeat() {
   const t = setInterval(() => {
     const bus = getBus();
     if (!bus || !sessions.size) return;
-    bus.refreshPresence([...sessions.keys()], PRESENCE_TTL_SEC).catch(() => {});
+    bus.refreshPresence([...sessions.keys()].filter(isConnected), PRESENCE_TTL_SEC).catch(() => {});
   }, PRESENCE_REFRESH_MS);
   if (t.unref) t.unref();
   return t;
@@ -635,6 +665,13 @@ function startBusSubscriptions() {
     const target = Number(m.target_account_id);
     if (!sessions.has(target)) return; // another node owns this client (or it's offline)
     const content = Buffer.isBuffer(m.content) ? m.content : Buffer.from(m.content || []);
+    if (!isConnected(target)) {
+      if (KEEP_FOR_RECONNECT.has(Number(m.protocol))) {
+        const entry = getSession(target);
+        entry.pending = [...(entry.pending || []), { protocol: m.protocol, cmd: m.cmd, content }].slice(-3);
+      }
+      return;
+    }
     notifyRaw(target, m.protocol, m.cmd, content);
     logger.info(`[tcp] relay gw.push -> uid=${target} protocol=${m.protocol} cmd=${m.cmd} (${content.length}B)`);
   });
@@ -680,7 +717,13 @@ function startBusSubscriptions() {
     try {
       const fresh = await getRepo().getById(uid);
       if (fresh) {
+        const { coins, gems } = entry.account;
+        const lookBefore = lookOf(entry.account);
         Object.assign(entry.account, fresh); // mutate in place — the matchmaker holds this ref
+        if (Number(coins) !== Number(fresh.coins) || Number(gems) !== Number(fresh.gems)) pushWallet(uid, fresh);
+        // Teammates see a new outfit, pet, name or rank at once.
+        const group = groups.getGroupForAccount(uid);
+        if (group && group.members.length > 1 && lookOf(entry.account) !== lookBefore) groups.broadcastGroupInfo(group, module.exports);
         logger.info(`[tcp] refreshed cached account uid=${uid} (player.updated)`);
       }
     } catch (e) {
@@ -688,27 +731,15 @@ function startBusSubscriptions() {
     }
   });
 
-  bus.subscribePS('chat.push', (env) => {
-    try {
-      const m = Bus.payload(env, 'GatewayPush');
-      if (m && m.payload) {
-        const target = Number(m.target_account_id || m.target_uid || 0);
-        const content = Buffer.isBuffer(m.payload) ? m.payload : Buffer.from(m.payload || []);
-        if (target > 0) {
-          if (sessions.has(target)) {
-            notifyRaw(target, m.protocol || 18, m.subcmd || m.cmd || 2, content);
-          }
-        } else {
-          // World broadcast to all sessions on this gateway
-          for (const uid of sessions.keys()) {
-            notifyRaw(uid, m.protocol || 18, m.subcmd || m.cmd || 2, content);
-          }
-        }
-      }
-    } catch (_) {}
+  // The match server entered or left a player: their friends see "in game" change.
+  bus.subscribePS('presence.changed', (env) => {
+    presence.changed(Number(Bus.payload(env, 'PlayerUpdated').account_id), module.exports);
   });
 
-  logger.info('[tcp] bus subscriptions up (gw.push, session.revoke, player.updated, chat.push)');
+  // chat.push is delivered by the chat server only: every client keeps a chat connection there, so a
+  // second copy from here would show each message twice.
+
+  logger.info('[tcp] bus subscriptions up (gw.push, session.revoke, player.updated, presence.changed)');
 }
 
 function createGateway() {
@@ -718,4 +749,4 @@ function createGateway() {
   return net.createServer(handleConnection);
 }
 
-module.exports = { createGateway, notify, notifyRaw, push, pushRaw, kick, isOnline, onlineCount, sessions };
+module.exports = { createGateway, notify, notifyRaw, push, pushRaw, kick, isOnline, isConnected, onlineCount, sessions };

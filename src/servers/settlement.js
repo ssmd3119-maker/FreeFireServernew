@@ -7,15 +7,16 @@
 // idempotently — at-least-once Stream delivery can't double-credit (see the ledger PK).
 // Requires DATABASE_URL (it writes the match_results ledger and credits accounts).
 const config = require('../../config/default');
+require('dotenv').config();
 const logger = require('../logger');
 const { Bus } = require('../bus');
 const { getRepo } = require('../db/repo');
+const eventPush = require('../events/push');
 const { EProtocol, EStats } = require('../tcp/protocol');
 const { buildStatsRes } = require('../tcp/matchstats');
-const { isEligibleMatch } = require('../ep/missions');
 
 const GROUP = 'settlement';
-const MODE_TTL_SECONDS = 7200;
+const { isBORating } = require('../handlers/_boRanking');
 
 async function getMatchMode(bus, matchId) {
   try {
@@ -33,10 +34,15 @@ async function getMatchMode(bus, matchId) {
   }
 }
 
-function isBORating(mode) {
-  return !!mode && Number(mode.game_mode) === 15 && Number(mode.match_mode) === 6;
+// Per-player counters the match server stores next to the result (see publishDetail in results.go).
+async function getDetail(bus, matchId, accountId) {
+  try {
+    return JSON.parse(await bus.getKey(`epmatch:${matchId}:${accountId}`)) || {};
+  } catch (e) {
+    logger.warn(`[settlement] detail match=${matchId} uid=${accountId}: ${e.message}`);
+    return {};
+  }
 }
-
 
 async function handleMatchResult(env, repo, bus) {
   const mr = Bus.payload(env, 'MatchResult');
@@ -44,55 +50,65 @@ async function handleMatchResult(env, repo, bus) {
     logger.warn('[settlement] match.result missing match_id/players — dropping');
     return;
   }
-  let mode = await getMatchMode(bus, mr.match_id);
-  // Backstop for matches created before the Redis mode key was introduced:
-  // ranked Go matches now put +1 in PlayerResult.rank_points on a BO-RATING win.
-  // Ordinary CS currently sends 0, so this fallback does not alter casual CS.
-  if (!mode && mr.players.some((p) => Number(p.rank_points || 0) === 1)) {
-    mode = { game_mode: 15, match_mode: 6, map_id: 1 };
-    logger.warn(`[settlement] match=${mr.match_id}: using ranked-BO result marker fallback`);
-  }
+  const mode = await getMatchMode(bus, mr.match_id);
   let credited = 0;
-  let boRanked = 0;
+  let ranked = 0;
+  const results = {}; // account_id -> { detail, ladder } for the result screen
   for (const pr of mr.players) {
     if (!pr.account_id) continue;
-    const r = await repo.settleMatchResult(mr.match_id, pr, mode);
+    const uid = Number(pr.account_id);
+    const detail = await getDetail(bus, mr.match_id, uid);
+    const r = await repo.settleMatchResult(mr.match_id, pr, mode, detail);
     if (r.credited) credited++;
 
-    // Refresh the gateway's in-memory player snapshot immediately after an eligible
-    // CS result so EP mission progress/badges are visible without a relog.
-    if (r.fresh && isEligibleMatch(mode)) {
-      try {
-        await bus.publishPS('player.updated', 'PlayerUpdated', { account_id: Number(pr.account_id) });
-      } catch (_) {}
-    }
-
+    let ladder = r.br;
     if (isBORating(mode)) {
       const rr = await repo.settleBORanking(mr.match_id, pr);
-      if (rr.fresh && rr.updated) {
-        boRanked++;
-        if (Number(rr.diamond_reward || 0) > 0) {
-          logger.info(`[settlement] BO rank-up reward uid=${pr.account_id} rank=${rr.rank_before}->${rr.rank_after} diamonds=+${rr.diamond_reward} total=${rr.gems_after}`);
-        }
-        try {
-          await bus.publishPS('player.updated', 'PlayerUpdated', {
-            account_id: Number(pr.account_id)
-          });
-        } catch (_) {}
+      if (rr.fresh) ladder = rr;
+      if (rr.diamond_reward) {
+        logger.info(`[settlement] CS rank-up reward uid=${uid} rank=${rr.rank_before}->${rr.rank_after} diamonds=+${rr.diamond_reward} total=${rr.gems_after}`);
       }
     }
+    if (ladder) {
+      ranked++;
+      logger.info(`[settlement] ranked uid=${uid} points=${ladder.points_before}->${ladder.points_after} rank=${ladder.rank_before}->${ladder.rank_after}`);
+    }
+    results[uid] = { detail, ladder };
+
+    // Elite Pass medals from missions finished by this match.
+    if (r.medalsNow) {
+      await eventPush.medals(r.medalsNow, logger, bus);
+      await eventPush.items(uid, r.medalsNow.missionItems, logger, bus);
+      await eventPush.wallet(r.medalsNow, logger);
+    }
+
+    // Rewards of daily and weekly missions finished by this match.
+    if (r.rewarded) {
+      await eventPush.wallet(r.rewarded, logger);
+      await eventPush.items(uid, r.rewarded.items, logger, bus);
+    }
+
+    // Live progress for the daily mission screen.
+    if (r.missions && r.missions.length) {
+      try { await eventPush.activities(uid, r.missions, bus); } catch (e) { logger.warn(`[settlement] mission push: ${e.message}`); }
+    }
+
+    // Refresh the gateway's in-memory player so coins, missions and rank show without a relog.
+    if (r.fresh || ladder) {
+      try { await bus.publishPS('player.updated', 'PlayerUpdated', { account_id: uid }); } catch (_) { /* best effort */ }
+    }
   }
-  if (!mode) logger.warn(`[settlement] match=${mr.match_id}: mode metadata missing; BO-RATING settlement skipped`);
-  logger.info(`[settlement] match=${mr.match_id} players=${mr.players.length} credited=${credited} bo_ranked=${boRanked}`);
+  if (!mode) logger.warn(`[settlement] match=${mr.match_id}: mode metadata missing; ranked settlement skipped`);
+  logger.info(`[settlement] match=${mr.match_id} players=${mr.players.length} credited=${credited} ranked=${ranked}`);
   // Post-match lobby scoreboard: push MATCHSTATS_NTF to each ONLINE player with their
   // rewards (MatchIncome) + the full scoreboard (MatchStats.teammates). Best-effort —
   // the settled ledger is the source of truth; this is just the UI push.
-  try { await pushMatchStats(mr, repo, bus); } catch (e) { logger.warn(`[settlement] match-stats push: ${e.message}`); }
+  try { await pushMatchStats(mr, repo, bus, mode, results); } catch (e) { logger.warn(`[settlement] match-stats push: ${e.message}`); }
 }
 
 // Push the post-match result UI to each connected player (protocol STATS /
 // MATCHSTATS_NTF) via the gw.push relay, built from the same settled data.
-async function pushMatchStats(mr, repo, bus) {
+async function pushMatchStats(mr, repo, bus, mode, results) {
   const accts = {};
   await Promise.all(mr.players.map(async (pr) => {
     const acc = await repo.getById(pr.account_id).catch(() => null);
@@ -106,8 +122,8 @@ async function pushMatchStats(mr, repo, bus) {
   }));
   let pushed = 0;
   for (const pr of mr.players) {
-    if (!(await bus.getNode(pr.account_id))) continue; // offline -> nothing to show
-    const content = buildStatsRes(pr, mr.players, accts, mr.match_id, await getMatchMode(bus, mr.match_id));
+    if (!accts[pr.account_id]) continue;
+    const content = buildStatsRes(pr, mr.players, accts, mr.match_id, mode, results);
     if (!content) continue;
     await bus.publishPS('gw.push', 'GatewayPush', {
       target_account_id: pr.account_id,
@@ -115,9 +131,9 @@ async function pushMatchStats(mr, repo, bus) {
       cmd: EStats.MATCHSTATS_NTF,
       content
     });
-    pushed++;
+    pushed++; // the gateway keeps it for a player who is reconnecting
   }
-  if (pushed) logger.info(`[settlement] pushed match-stats to ${pushed} online player(s) for match=${mr.match_id}`);
+  if (pushed) logger.info(`[settlement] pushed match-stats for ${pushed} player(s) for match=${mr.match_id}`);
 }
 
 async function main() {

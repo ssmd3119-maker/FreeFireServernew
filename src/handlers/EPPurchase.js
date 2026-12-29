@@ -9,13 +9,14 @@
 'use strict';
 
 const { requireAccount } = require('./_shared');
+const push = require('../events/push');
 const { ensureCurrentBadge, addCurrentBadges, CURRENT_BADGE_ID, CURRENT_EP_EVENT_ID } = require('../ep/badges');
 
 // Elite Pass purchase cost
 const EP_COST = 800;
 const EP_START_BONUS_MEDALS = 50;
 
-function handleEPPurchase(reqObj, ctx) {
+async function handleEPPurchase(reqObj, ctx) {
   const account = requireAccount(ctx);
   
   // 1. Validate account presence
@@ -37,7 +38,8 @@ function handleEPPurchase(reqObj, ctx) {
   
   if (currentGems < EP_COST) {
     ctx.logger.warn(`[ported] EPPurchase failed: insufficient gems. uid=${account.uid}, needed=${EP_COST}, have=${currentGems}`);
-    return { error: 'INSUFFICIENT_GEMS' }; 
+    ctx.ret = 1;
+    return {};
   }
 
   // 3. Deduct currency
@@ -64,6 +66,8 @@ function handleEPPurchase(reqObj, ctx) {
   account.wallet.gems = Number(account.gems || 0);
   account.wallet.coins = Number(account.coins || account.wallet.coins || 0);
   ctx.savePlayer();
+  await push.balance(account, ctx.logger);
+  await push.medals(account, ctx.logger);
 
   ctx.logger.info(`[ported] EPPurchase uid=${account.uid} success. gems: ${currentGems} -> ${account.gems}, elite_pass=true, bonus_medals=${EP_START_BONUS_MEDALS}, medal_total=${medalTotal}`);
   

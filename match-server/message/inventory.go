@@ -37,6 +37,9 @@ type Equipment struct {
 	Unique uint32
 }
 
+// BagCapacity is what a player can carry without a backpack item.
+const BagCapacity = 300
+
 // SyncInventory builds the cmd 174 payload (BGKCMKNDAGA): the player's inventory,
 // attachments, and slot→item equipment mapping, plus the in-hand item. Verified from
 // BGKCMKNDAGA::Serialize @0x37dc960 — the list counts are i16 (NOT u32 like the older
@@ -54,8 +57,10 @@ func SyncInventory(playerID uint32, inventory, attachments []InvItem, equipment 
 		w.U32(e.Unique)
 	}
 	w.U32(itemOnHand)
-	w.I32(0) // PHLFCPAOBMJ (unknown; 0)
-	w.I32(0) // JGHFAGHIGOG (unknown; 0)
+	// The two capacity fields. With (0, BagCapacity) the phone still showed a full backpack, so the
+	// capacity goes first; the client's code that reads them is not readable.
+	w.I32(BagCapacity) // PHLFCPAOBMJ
+	w.I32(0)           // JGHFAGHIGOG
 	return w.B
 }
 

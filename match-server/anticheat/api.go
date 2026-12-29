@@ -2,6 +2,7 @@ package anticheat
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -49,12 +50,13 @@ func (api *APIServer) routes() {
 
 func (api *APIServer) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := r.Header.Get("X-Admin-Token")
-		if token == "" {
-			token = r.URL.Query().Get("token")
+		if api.cfg.AdminAPIToken == "" {
+			http.Error(w, `{"error":"admin api disabled"}`, http.StatusForbidden)
+			return
 		}
-
-		if api.cfg.AdminAPIToken != "" && token != api.cfg.AdminAPIToken {
+		token := r.Header.Get("X-Admin-Token")
+		if len(token) != len(api.cfg.AdminAPIToken) ||
+			subtle.ConstantTimeCompare([]byte(token), []byte(api.cfg.AdminAPIToken)) != 1 {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}

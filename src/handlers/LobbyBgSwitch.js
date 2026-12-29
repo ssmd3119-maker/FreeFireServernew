@@ -31,7 +31,7 @@ function envBool(value, fallback) {
 }
 
 function getLobbyBgConfig(requestedRegion = (process.env.SERVER_REGION || 'ME')) {
-  envBool(process.env.LOBBY_BG_ENABLED, true);
+  const enabled = envBool(process.env.LOBBY_BG_ENABLED, true);
   const region = String(process.env.LOBBY_BG_REGION || DEFAULT.region).trim() || DEFAULT.region;
   const requested = String(requestedRegion || region).trim().toUpperCase();
   const iID = Number.parseInt(process.env.LOBBY_BG_ID || DEFAULT.iID, 10);
@@ -43,7 +43,8 @@ function getLobbyBgConfig(requestedRegion = (process.env.SERVER_REGION || 'ME'))
   return {
     region: requested || region,
     iID: Number.isFinite(iID) ? iID : DEFAULT.iID,
-    resource
+    resource,
+    enabled
   };
 }
 

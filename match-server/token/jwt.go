@@ -66,6 +66,17 @@ func Verify(tok string, secret []byte) (*Claims, error) {
 		return nil, errors.New("invalid parts")
 	}
 
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, ErrMalformed
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil || hdr.Alg != "HS256" {
+		return nil, ErrMalformed
+	}
+
 	signingInput := parts[0] + "." + parts[1]
 
 	mac := hmac.New(sha256.New, secret)

@@ -92,6 +92,7 @@ function loadHandlers() {
 
   const registerEntry = (entry, file) => {
     if (entry && typeof entry.endpoint === 'string' && typeof entry.handler === 'function') {
+      if (entry.fallback && handlers.has(entry.endpoint)) return true; // a real handler loaded earlier wins
       registerHandler(entry.endpoint, entry.handler, {
         reqType: entry.reqType,
         resType: entry.resType
@@ -345,6 +346,7 @@ function createProtocolRouter({ filter } = {}) {
       // don't try to encode/send again.
       if (res.headersSent) return;
       if (resObj === undefined || resObj === null) resObj = {};
+      if (ctx.ret) logger.warn(`[router] ${cmd} uid=${account ? account.uid : '?'} refused (code ${ctx.ret})`);
       req.decodedResponse = resObj;
 
       // 4) Encode + transport wrap (responses are plaintext protobuf).

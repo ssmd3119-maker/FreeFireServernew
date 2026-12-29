@@ -62,7 +62,7 @@ func LoadConfig() *Config {
 		AimEnabled:             getEnvAsBool("ANTICHEAT_AIM_ENABLED", true),
 		FireRateEnabled:        getEnvAsBool("ANTICHEAT_FIRERATE_ENABLED", true),
 		PacketEnabled:          getEnvAsBool("ANTICHEAT_PACKET_ENABLED", true),
-		WallhackEnabled:        getEnvAsBool("ANTICHEAT_WALLHACK_ENABLED", true),
+		WallhackEnabled:        getEnvAsBool("ANTICHEAT_WALLHACK_ENABLED", false), // it knows two test boxes, not the real maps
 		ScoreMonitor:           getEnvAsFloat("ANTICHEAT_SCORE_MONITOR", 20.0),
 		ScoreHigh:              getEnvAsFloat("ANTICHEAT_SCORE_HIGH", 40.0),
 		ScoreCritical:          getEnvAsFloat("ANTICHEAT_SCORE_CRITICAL", 60.0),

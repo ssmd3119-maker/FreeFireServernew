@@ -113,8 +113,8 @@ var skillDB = map[uint32]skillDef{
 	3456: {name: "Chrono Max", active: true, durationMs: 6000, cooldownMs: 110000},
 
 	// Skyler — Riptide Rhythm (sonic wave, heals 25 HP, 40 s CD; instant blast)
-	3206: {name: "Skyler (Riptide Rhythm)", active: true, durationMs: 1000, cooldownMs: 40000, healFlat: 25},
-	2206: {name: "Skyler Variant", active: true, durationMs: 1000, cooldownMs: 40000, healFlat: 25},
+	3206: {name: "Skyler (Riptide Rhythm)", active: true, durationMs: 5000, cooldownMs: 40000, healFlat: 25},
+	2206: {name: "Skyler Variant", active: true, durationMs: 5000, cooldownMs: 40000, healFlat: 25},
 
 	// Steffie — Painted Refuge (graffiti area, 15 s, 60 s CD, heals 15 HP)
 	2306: {name: "Steffie (Painted Refuge)", active: true, durationMs: 15000, cooldownMs: 60000, healFlat: 15},
@@ -207,15 +207,16 @@ var skillDB = map[uint32]skillDef{
 // buildSkillStatePayload encodes the CmdSyncActiveSkillState (cmd 246) payload.
 // Client packet class: GPBEINJKAFN (TypeDefIndex: 6588, 30 bytes wire format).
 // Wire layout:
-//   [entityID:  u32 LE] (bytes 0..3)
-//   [skillID:   u32 LE] (bytes 4..7)
-//   [status:    u32 LE] (bytes 8..11) IAJPAFDOPII enum: 0=StartCasting, 1=StartEffecting, 2=StopEffecting, 3=BanActiveSkill, 4=RefreshCoolDown
-//   [paramFloat:f32 LE] (bytes 12..15) DOGNLFPPGPP: the client CurrentServerTime at which this
-//                                       status began (see skillClock) — NOT a duration
-//   [uintParam: u32 LE] (bytes 16..19) HNFNGENPNMP: 0
-//   [intParam:  i32 LE] (bytes 20..23) FDCHFDKBAEN: phase index into ActiveSkillData.GetKeepingTime (0)
-//   [paramFloat2:f32 LE] (bytes 24..27) JBFELFDJKIP: 0
-//   [listCount: i16 LE] (bytes 28..29) DCFEPKHAHBE: 0 (empty list)
+//
+//	[entityID:  u32 LE] (bytes 0..3)
+//	[skillID:   u32 LE] (bytes 4..7)
+//	[status:    u32 LE] (bytes 8..11) IAJPAFDOPII enum: 0=StartCasting, 1=StartEffecting, 2=StopEffecting, 3=BanActiveSkill, 4=RefreshCoolDown
+//	[paramFloat:f32 LE] (bytes 12..15) DOGNLFPPGPP: the client CurrentServerTime at which this
+//	                                    status began (see skillClock) — NOT a duration
+//	[uintParam: u32 LE] (bytes 16..19) HNFNGENPNMP: 0
+//	[intParam:  i32 LE] (bytes 20..23) FDCHFDKBAEN: phase index into ActiveSkillData.GetKeepingTime (0)
+//	[paramFloat2:f32 LE] (bytes 24..27) JBFELFDJKIP: 0
+//	[listCount: i16 LE] (bytes 28..29) DCFEPKHAHBE: 0 (empty list)
 func buildSkillStatePayload(entityID uint32, skillID uint32, status uint32, paramFloat float32) []byte {
 	buf := make([]byte, 30)
 	binary.LittleEndian.PutUint32(buf[0:4], entityID)
@@ -557,7 +558,10 @@ func (s *session) ActivateActiveSkill(requestedSkillID uint32, seq uint16, rawPa
 		m.broadcastAll(packet.CmdUseActiveSkill, payload)
 	}
 
-	// B. Broadcast StartEffecting (CmdSyncActiveSkillState 246 status 1)
+	// B. The client's cycle is casting -> effect -> stop. Without the casting step it showed no cooldown.
+	m.broadcastAll(packet.CmdSyncActiveSkillState,
+		buildSkillStatePayload(s.entityID, targetSkillID, SkillSyncStartCasting, m.skillClock()))
+	// Broadcast StartEffecting (CmdSyncActiveSkillState 246 status 1)
 	stateActive := buildSkillStatePayload(s.entityID, targetSkillID, SkillSyncStartEffecting, m.skillClock())
 	m.broadcastAll(packet.CmdSyncActiveSkillState, stateActive)
 
@@ -628,9 +632,8 @@ func (s *session) stepSkill(now time.Time) {
 			stateStop := buildSkillStatePayload(s.entityID, s.skillState.SkillID, SkillSyncStopEffecting, s.match.skillClock())
 			m.broadcastAll(packet.CmdSyncActiveSkillState, stateStop)
 
-			// Broadcast CmdStopActiveSkill (cmd 245)
-			stopPayload := buildStopSkillPayload(s.entityID, s.skillState.SkillID)
-			m.broadcastAll(packet.CmdStopActiveSkill, stopPayload)
+			// No cmd 245 here: that cancels a skill, and with it the phone showed no cooldown after
+			// the effect. It is sent only when the player or a knock-down cuts the effect short.
 
 			log.Printf("[SKILL_EFFECT_ENDED] acc=%d ent=%#x skill=%d state=COOLDOWN cdEnds=%v",
 				s.player.AccountID, s.entityID, s.skillState.SkillID, s.skillState.CooldownEndsAt)

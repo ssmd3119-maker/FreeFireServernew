@@ -33,6 +33,12 @@ func r100(v float64) int16  { return int16(math.Round(v * 100)) }
 // grounded (verify live so the client doesn't drop into parachute/football state).
 // Velocity is zero (stationary spawn); keepRotation is false so facing is applied.
 func ForceTeleport(playerID, seq uint32, pos, facing Vec3, physState byte) []byte {
+	return ForceTeleportState(playerID, seq, pos, facing, physState, PoseStanding)
+}
+
+// ForceTeleportState is ForceTeleport with an explicit pose, e.g. PhysSkyDiving + PoseSkyDiving to
+// put a player into free fall above the map.
+func ForceTeleportState(playerID, seq uint32, pos, facing Vec3, physState, pose byte) []byte {
 	w := &Writer{}
 	w.U32(playerID)                                       // IHAAMHPPLMG target player id
 	w.U32(seq)                                            // MAKGDLHLKOG force-sync token
@@ -40,7 +46,7 @@ func ForceTeleport(playerID, seq uint32, pos, facing Vec3, physState byte) []byt
 	w.hjln(r100(facing.X), r100(facing.Y), r100(facing.Z)) // PDBOFPMDKMM = HJLNLDIMIMK facing
 	w.hjln(0, 0, 0)                                       // LMNBBBCKMGB velocity (0 = stationary)
 	w.U8(physState)                                       // GHGCGGOLKIP phys-state enum
-	w.U8(0)                                               // KIFHHPBIOHK sub-arg
+	w.U8(pose)                                            // KIFHHPBIOHK pose
 	w.U16(0)                                              // IABJNDBNDBK move-platform id (0 = world)
 	w.U8(0)                                               // EKMACOMDMFL keep-rotation (0 = apply facing)
 	return w.B

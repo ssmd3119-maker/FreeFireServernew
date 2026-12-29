@@ -235,13 +235,13 @@ module.exports = function registerSdkRoutes(app, { guests, accounts }) {
     }
 
     const { refreshAccessToken } = require('@auth/shared');
-    const { access_token, access_expiry } = await refreshAccessToken(guests, user.open_id, { now });
+    const { access_token, access_expiry, refresh_token, refresh_expiry } = await refreshAccessToken(guests, user.open_id, { now });
     return res.status(200).json({
       access_token,
       expiry_time: access_expiry,
       open_id: user.open_id,
-      refresh_token: user.refresh_token,
-      refresh_expiry_time: user.refresh_expiry,
+      refresh_token,
+      refresh_expiry_time: refresh_expiry,
       token_type: 'Bearer',
       uid: Number(user.uid),
     });
@@ -313,8 +313,9 @@ module.exports = function registerSdkRoutes(app, { guests, accounts }) {
     if (!user && refreshToken) {
       user = await guests.findByRefreshToken(refreshToken);
     }
-    if (!user && explicitOpenId) {
-      user = await guests.findByOpenId(explicitOpenId);
+    // An open_id is not a secret: without a valid token it must not open an existing account.
+    if (!user && explicitOpenId && await guests.findByOpenId(explicitOpenId)) {
+      return res.status(200).json({ error: 'invalid_grant', code: 2017 });
     }
 
     if (user) {

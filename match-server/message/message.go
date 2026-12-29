@@ -47,13 +47,16 @@ func (w *Writer) U32List(v []uint32) {
 	}
 }
 
-// FlightLine defines an airplane flight path for Battle Royale.
+// FlightLine is the Battle Royale airplane route (PGKJDKIJGJD in cmd 100). The client places the
+// plane at Lerp(Start, End, CurrentServerTime/Duration), so the match clock must read 0 when the
+// flight starts. StartJump and EndJump are fractions of the route (0..1): the jump button is
+// enabled from StartJump and everybody still seated is dropped at EndJump.
 type FlightLine struct {
-	ID    uint16
-	Start Vec3
-	End   Vec3
-	Speed float32
-	Time  float32
+	Duration  uint16 // seconds
+	Start     Vec3
+	End       Vec3
+	StartJump float32
+	EndJump   float32
 }
 
 func JoinMatchRes(result uint32, matchID uint64, roomSetting, roomSetting2 uint32, flight *FlightLine) []byte {
@@ -77,11 +80,11 @@ func JoinMatchRes(result uint32, matchID uint64, roomSetting, roomSetting2 uint3
 	w.U32(0)             // DPOPAMPEKGA
 	// MDGGALNBIKP : PGKJDKIJGJD { i16, DEACEIFBHJK, DEACEIFBHJK, f32, f32 }
 	if flight != nil {
-		w.I16(int16(flight.ID))
+		w.I16(int16(flight.Duration))
 		w.vec3i(r1000(flight.Start.X), r1000(flight.Start.Y), r1000(flight.Start.Z))
 		w.vec3i(r1000(flight.End.X), r1000(flight.End.Y), r1000(flight.End.Z))
-		w.F32(flight.Speed)
-		w.F32(flight.Time)
+		w.F32(flight.StartJump)
+		w.F32(flight.EndJump)
 	} else {
 		w.I16(0)
 		w.vec3i(0, 0, 0)

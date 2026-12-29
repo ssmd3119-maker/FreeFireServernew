@@ -105,15 +105,15 @@ function leaveChannel(key, uid) {
   }
 }
 
-/** Remove a player from active channel rosters on disconnect, but KEEP secrets persistent */
+/** Forget a player completely (their reconnect time is over). */
 function leaveAll(uid) {
-  const keys = memberChannels.get(uid);
-  if (!keys) return;
-  for (const key of keys) {
+  for (const key of memberChannels.get(uid) || []) {
     const s = channelMembers.get(key);
     if (s) { s.delete(uid); if (s.size === 0) channelMembers.delete(key); }
   }
   memberChannels.delete(uid);
+  playerSecrets.delete(uid);
+  for (const [key, m] of channelSecrets) { m.delete(uid); if (!m.size) channelSecrets.delete(key); }
 }
 
 function getMembers(key) {
@@ -224,7 +224,7 @@ async function handleTextMsg(reqObj, ctx) {
   };
 
   const ntfObj = {
-    sender_id: Number(reqObj && reqObj.sender_id ? reqObj.sender_id : uid),
+    sender_id: uid,
     channel_id: Number(channel_id),
     channel_type: Number(channel_type),
     content: String(content),
@@ -240,8 +240,18 @@ async function handleTextMsg(reqObj, ctx) {
   const targets = new Set(getMembers(key));
   targets.add(uid); // always include sender
 
-  // For World Chat (type=5), Fast Team Recruitment (type=6) and Clan Chat (type=1): fan out to ALL online gateway sessions
-  if (channel_type === 5 || channel_type === 6 || channel_type === 1 || key === WORLD_CHANNEL_KEY) {
+  // Clan chat: only the members of the sender's own clan.
+  if (channel_type === 1) {
+    const clanId = Number(ctx.account.clan_id || 0);
+    if (!clanId) return ntfObj;
+    targets.clear();
+    for (const s of ctx.gateway.sessions.values()) {
+      if (Number(s.account.clan_id || 0) === clanId) targets.add(Number(s.account.uid));
+    }
+  }
+
+  // World chat (type=5) and fast team recruitment (type=6): every online player
+  if (channel_type === 5 || channel_type === 6 || key === WORLD_CHANNEL_KEY) {
     if (ctx.gateway && ctx.gateway.sessions && ctx.gateway.sessions.size > 0) {
       for (const memberUid of ctx.gateway.sessions.keys()) {
         const nUid = Number(memberUid);
@@ -284,12 +294,12 @@ async function handleTextMsg(reqObj, ctx) {
     if (bus) {
       const T = lookup('tcp.TextMsgReq');
       if (T) {
-        const payload = Buffer.from(T.encode(T.fromObject(ntfObj)).finish());
+        const content = Buffer.from(T.encode(T.fromObject(ntfObj)).finish());
         bus.publishPS('chat.push', 'GatewayPush', {
-          target_account_id: (channel_type === 5 || channel_type === 6 || key === WORLD_CHANNEL_KEY) ? 0 : uid,
+          target_account_id: 0,
           protocol: EProtocol.CHANNEL,
           cmd: EChannel.TEXT_MSG_NTF,
-          payload
+          content
         }).catch(() => {});
       }
     }

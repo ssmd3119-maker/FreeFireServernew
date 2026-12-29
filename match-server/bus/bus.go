@@ -28,6 +28,7 @@ const (
 type outMsg struct {
 	key string
 	env []byte
+	ttl time.Duration // > 0: a plain key to SET, not an event
 }
 
 // Bus wraps a Redis client with the envelope + routing conventions. One per
@@ -40,6 +41,8 @@ type Bus struct {
 	out    chan outMsg
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	drained chan struct{} // closed when the drainer has stopped
 }
 
 // New connects to Redis (redisURL is a redis:// URL) and starts the publish
@@ -57,6 +60,8 @@ func New(redisURL, source, node string) (*Bus, error) {
 		out:    make(chan outMsg, publishBuffer),
 		ctx:    ctx,
 		cancel: cancel,
+
+		drained: make(chan struct{}),
 	}
 	if err := b.rdb.Ping(ctx).Err(); err != nil {
 		cancel()
@@ -110,26 +115,53 @@ func (b *Bus) PublishPS(typ string, msg proto.Message) {
 	}
 }
 
+// SetAsync writes a plain key off the hot path. It goes through the same queue as the events, so a
+// consumer of a later Publish always finds the key.
+func (b *Bus) SetAsync(key string, value []byte, ttl time.Duration) {
+	select {
+	case b.out <- outMsg{key: key, env: value, ttl: ttl}:
+	default:
+		log.Printf("[bus] publish buffer full — dropped key %s", key)
+	}
+}
+
 func (b *Bus) drain() {
-	for {
-		select {
-		case <-b.ctx.Done():
+	defer close(b.drained)
+	for m := range b.out {
+		if m.key == "" { // sentinel from Close
 			return
-		case m := <-b.out:
-			var err error
-			if strings.HasPrefix(m.key, "stream:") {
-				err = b.rdb.XAdd(b.ctx, &redis.XAddArgs{
-					Stream: m.key, MaxLen: streamMaxLen, Approx: true,
-					Values: map[string]interface{}{"env": m.env},
-				}).Err()
-			} else {
-				err = b.rdb.Publish(b.ctx, m.key, m.env).Err()
+		}
+		// Only streams carry results that must not be lost: retry them over a short Redis outage.
+		tries := 1
+		if strings.HasPrefix(m.key, "stream:") {
+			tries = 5
+		}
+		var err error
+		for i := 0; i < tries; i++ {
+			if i > 0 {
+				time.Sleep(time.Duration(i) * 300 * time.Millisecond)
 			}
-			if err != nil && b.ctx.Err() == nil {
-				log.Printf("[bus] deliver %s: %v", m.key, err)
+			if err = b.deliver(m); err == nil {
+				break
 			}
 		}
+		if err != nil {
+			log.Printf("[bus] deliver %s: %v", m.key, err)
+		}
 	}
+}
+
+func (b *Bus) deliver(m outMsg) error {
+	switch {
+	case m.ttl > 0:
+		return b.rdb.Set(b.ctx, m.key, m.env, m.ttl).Err()
+	case strings.HasPrefix(m.key, "stream:"):
+		return b.rdb.XAdd(b.ctx, &redis.XAddArgs{
+			Stream: m.key, MaxLen: streamMaxLen, Approx: true,
+			Values: map[string]interface{}{"env": m.env},
+		}).Err()
+	}
+	return b.rdb.Publish(b.ctx, m.key, m.env).Err()
 }
 
 // SubscribeStream joins <group> on stream:<typ> and runs handler for each
@@ -235,8 +267,17 @@ func (b *Bus) RegisterServer(addr string, nowUnix int64) error {
 	return b.rdb.ZAdd(b.ctx, "matchservers", redis.Z{Score: float64(nowUnix), Member: addr}).Err()
 }
 
-// Close stops the drainer and subscriptions and closes the Redis connection.
+// Close delivers what is still queued (at most 3 s), then stops the subscriptions and closes the
+// Redis connection.
 func (b *Bus) Close() error {
+	select {
+	case b.out <- outMsg{}:
+		select {
+		case <-b.drained:
+		case <-time.After(3 * time.Second):
+		}
+	default:
+	}
 	b.cancel()
 	return b.rdb.Close()
 }

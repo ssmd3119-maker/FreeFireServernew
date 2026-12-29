@@ -43,6 +43,7 @@ var weaponAmmo = map[uint32]uint32{
 // room's advanced shop (which can stock lvl4) seeds durability via equipArmor; the default shop only
 // stocks lvl2/lvl3.
 var armorSlot = map[uint32]byte{
+	301: message.SlotVest, 304: message.SlotHelmet, // level 1, found on the ground
 	302: message.SlotVest, 303: message.SlotVest, 309: message.SlotVest, // vest lvl2 / lvl3 / lvl4
 	305: message.SlotHelmet, 306: message.SlotHelmet, 310: message.SlotHelmet, // helmet lvl2 / lvl3 / lvl4
 }
@@ -226,7 +227,7 @@ func (s *session) handleCSPurchase(p *packet.Packet) {
 		s.grantMushroom(time.Now())
 		s.sendDataLog(packet.CmdCSPurchase, message.PurchaseResult(purchaseOK, coins),
 			fmt.Sprintf("cmd=408 buy OK mushroom -> ep=%d (%d/%d this round) coins=%d", s.ep, s.mushrooms, mushroomsPerRound, coins))
-		s.sendMushroomCount() // cmd 533: bump the shop cell's "N/2" label (the mushroom has no inventory count to drive it)
+		s.sendMushroomCount()                                 // cmd 533: bump the shop cell's "N/2" label (the mushroom has no inventory count to drive it)
 		s.sendVar(packet.CmdPRISync, s.match.priPayload(), 2) // eager: push the new EP + coins now
 		return
 	}
@@ -327,7 +328,7 @@ func (s *session) addPurchasedItem(item *message.ShopItem, qty uint32) (inv, att
 			s.pruneWeaponAttach(old.unique) // the overridden weapon leaves — forget its mounts (late-joiner resync)
 		}
 		s.itemOnHand = uid // switch to the newly bought weapon
-		s.weapons[place.slot] = csWeapon{slot: place.slot, data: item.ItemID, unique: uid, ammo: place.ammo}
+		s.holdWeapon(csWeapon{slot: place.slot, data: item.ItemID, unique: uid, ammo: place.ammo})
 	} else if u, existing, dup := s.trackedByData(item.ItemID, 0); dup && !place.isArmor {
 		// STACKABLE consumable already held (gloo/medkit/grenade): MERGE the repeat buy into
 		// the existing stack — reuse its unique, sum the count — instead of allocating a SECOND

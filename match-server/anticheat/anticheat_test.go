@@ -179,12 +179,12 @@ func TestFireRateDetection(t *testing.T) {
 	state := NewWeaponFireState()
 
 	now := time.Now()
-	// First AWM sniper shot (weapon ID = 11)
-	detector.CheckShot(state, 11, now, false, false)
+	// First AWM sniper shot (weapon ID = 4)
+	detector.CheckShot(state, 4, now, false, false)
 
-	// Second AWM shot after only 50ms (minimum allowed is 800ms)
+	// Second AWM shot after only 50ms (minimum allowed is 300ms)
 	rapidShotTime := now.Add(50 * time.Millisecond)
-	sig := detector.CheckShot(state, 11, rapidShotTime, false, false)
+	sig := detector.CheckShot(state, 4, rapidShotTime, false, false)
 
 	if sig == nil {
 		t.Fatal("expected rapid fire detection for AWM at 50ms interval")
@@ -207,9 +207,20 @@ func TestCombatValidation(t *testing.T) {
 	}
 
 	// 2. Weapon Range violation (shotgun at 300m)
-	sigRange, _ := detector.ValidateHit(1001, 1002, Vec3{X: 0, Y: 0, Z: 0}, Vec3{X: 300, Y: 0, Z: 0}, 9, 100, 2, true, true)
+	sigRange, _ := detector.ValidateHit(1001, 1002, Vec3{X: 0, Y: 0, Z: 0}, Vec3{X: 300, Y: 0, Z: 0}, 5, 100, 2, true, true)
 	if sigRange == nil {
 		t.Fatal("expected weapon range violation for shotgun at 300m")
+	}
+
+	// 3. Hits the real client sends must count: a 1100 headshot, a grenade held by nobody's gun slot
+	if sig, dmg := detector.ValidateHit(1001, 1002, Vec3{}, Vec3{X: 60}, 4, 1100, 1, true, true); sig != nil || dmg != 1100 {
+		t.Fatalf("1100 headshot rejected: %v %d", sig, dmg)
+	}
+	if sig, _ := detector.ValidateHit(1001, 1002, Vec3{}, Vec3{X: 30}, 17, 43, 2, true, true); sig == nil {
+		t.Fatal("machete hit at 30 m accepted")
+	}
+	if sig, _ := detector.ValidateHit(1001, 1002, Vec3{}, Vec3{X: 30}, WeaponUnknown, 150, 2, true, true); sig != nil {
+		t.Fatalf("grenade hit rejected: %v", sig)
 	}
 }
 

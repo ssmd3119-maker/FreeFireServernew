@@ -100,8 +100,8 @@ async function handler(reqObj, ctx) {
         secret: MATCH_SECRET,
         prepare_token: prepareToken,
         sleep_ms: 1,
-        map_id: room.map_id,
-        game_mode: room.game_mode,
+        map_id: matchmaker.sceneOf(room).map_id,
+        game_mode: matchmaker.sceneOf(room).game_mode,
         group_mode: room.group_mode,
         match_mode: ROOM_MATCH_MODE,
         // Night/dawn visual style: the client reads MatchmakingSussNtf.level_visual_style into

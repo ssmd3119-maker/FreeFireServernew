@@ -100,6 +100,9 @@ const (
 	CmdCSPurchase           = 408  // client <-> server: IIOCLGDNBBB (typed) — buy request / result (result carries new coin balance)
 	CmdShopPurchaseCount    = 533  // server -> client: JOOMADHAPPD (typed) — per-round PURCHASE COUNT per limited shop item ([i16 count]{u32 itemID,u32 count,u32 limit}); drives the shop cell's "N/limit" label (m_PurchaseCnt). NOT carried by the cmd 408 result.
 	CmdCSRoundResult        = 409  // server -> client: DMJPAJFMMMB (typed) — round result (winner team id -> VICTORY/DEFEAT + score tally)
+	CmdHayrickOrigins       = 263  // server -> client: RUDP_SYNC_HAYRICK_ORIRIONS — Leap of Faith jump points
+	CmdHayrickEnds          = 264  // server -> client: RUDP_SYNC_HAYRICK_ENDS — haystacks
+	CmdFaithJump            = 374  // client <-> server: RUDP_REQUEST_FAITH_JUMPING
 	CmdSafeZoneChange       = 117  // server -> client: KGOHADAMBLI (typed) — circular safezone (outer->inner shrink; EndMs drives the Fight timer)
 	CmdNotifyRevive         = 388  // server -> client: MJCMIMNHILD (typed) — revive an EXISTING dead player at a position (keeps team/faction/loadout)
 	CmdPRISync              = 900  // server -> client: PRI replication (per-player), 0x384. (1.70.1; ref's 500 is an unrelated typed handler AJNCGCHMNIP)
@@ -108,6 +111,7 @@ const (
 	CmdJoinMatchPost        = 440  // client -> server: RUDP_JOIN_MATCH_POST (match metadata + small/tail prepare_token)
 	CmdSyncServerTime       = 1000 // server -> client: uint32 ServerGameTickCount; client clock = tick/30s (drives the CS timers)
 	CmdClientPos            = 1001 // client -> server: per-tick position/state update (carries the local player's world pos)
+	CmdClientPosV2          = 1012 // server -> client: compressed 25B remote player state sync applied by FF 1.70.x
 	CmdUseActiveSkill       = 244  // client -> server: RUDP_USE_ACTIVE_SKILL — player triggered active skill
 	CmdStopActiveSkill      = 245  // client -> server: RUDP_STOP_ACTIVE_SKILL — active skill ended
 	CmdSyncActiveSkillState = 246  // server -> client: RUDP_SYNC_ACTIVE_SKILL_STATE — active skill state sync
@@ -116,16 +120,16 @@ const (
 
 	// Training-mode (AlphaIsland) specific commands (C→S). Opcodes verified against the
 	// RUDP training enum in the client dump (dump.cs 497854-497868).
-	CmdTrainingReqAddInventory = 326 // client -> server: RUDP_TRAINING_REQUESTADDINVENTORY — player walked up to a weapon rack and asks for the item to be added DIRECTLY to inventory. The real "grant" path (no menu). Payload observed [u32 entity][u32 rackID][u8 action].
-	CmdTrainingIntoPortal      = 330 // client -> server: RUDP_TRAINING_INTOPROTAl — player stepped INTO A PORTAL (not a weapon rack; the old "RACK_SELECT" label was wrong). Telemetry; client drives its own portal teleport.
-	CmdTrainingEnterInvShop    = 334 // client -> server: RUDP_TRAINING_ENTERINVERTORYSHOP — player OPENED THE INVENTORY-SHOP MENU (the old "USE_RACK pickup" label was wrong). Menu-open telemetry, NOT an item pickup.
+	CmdTrainingReqAddInventory     = 326 // client -> server: RUDP_TRAINING_REQUESTADDINVENTORY — player walked up to a weapon rack and asks for the item to be added DIRECTLY to inventory. The real "grant" path (no menu). Payload observed [u32 entity][u32 rackID][u8 action].
+	CmdTrainingIntoPortal          = 330 // client -> server: RUDP_TRAINING_INTOPROTAl — player stepped INTO A PORTAL (not a weapon rack; the old "RACK_SELECT" label was wrong). Telemetry; client drives its own portal teleport.
+	CmdTrainingEnterInvShop        = 334 // client -> server: RUDP_TRAINING_ENTERINVERTORYSHOP — player OPENED THE INVENTORY-SHOP MENU (the old "USE_RACK pickup" label was wrong). Menu-open telemetry, NOT an item pickup.
 	CmdTrainingExchangeShop        = 322 // server -> client: Training shop catalogue payload.
 	CmdTrainingShowShop            = 323 // server -> client: Training shop open/selection payload.
 	CmdTrainingShopItemBuySuccess  = 324 // server -> client: RUDP_TRAINING_SHOPITEMBUYSUCESS
 	CmdTrainingExchangeItemSuccess = 325 // server -> client: RUDP_TRAINING_EXCHANGEITEMSUCESS
 
 	// Battle Royale specific commands (S→C)
-	CmdAirDrop = 175 // server -> client: RUDP_AIR_DROP — announces an AirDrop landing ([i32 X mm][i32 Y mm][i32 Z mm][u32 dropID])
+	CmdAirDrop = 154 // server -> client: RUDP_AIRDROP_START — flies a plane past a point, see message.AirDropStart
 )
 
 var (

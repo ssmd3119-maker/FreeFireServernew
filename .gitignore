@@ -44,3 +44,11 @@ cdn/downloads/*.apk
 *.xapk
 *.apk
 cdn/live/ABHotUpdates/android/
+
+# Local runtime state (scripts/stack.sh)
+.runtime/
+
+# Local DB, ephemeral tunnels & compiled binaries
+data/
+config/tunnels.json
+match-server/match-server

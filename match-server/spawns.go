@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"math/rand"
+	"sync"
 	"time"
 
 	"libmadoka/match-server/message"
@@ -91,12 +92,12 @@ type MapBounds struct {
 
 var mapBoundsTable = map[uint32]MapBounds{
 	1:  {MinX: -500, MaxX: 1600, MinZ: -800, MaxZ: 1000, MinGroundY: -1.0, DefaultPos: v(366.6, 15.9, -261.5)}, // Bermuda
-	2:  {MinX: -700, MaxX: 800, MinZ: -900, MaxZ: 800, MinGroundY: 2.0, DefaultPos: v(450.0, 10.0, -350.0)},   // Purgatory
+	2:  {MinX: -700, MaxX: 800, MinZ: -900, MaxZ: 800, MinGroundY: 2.0, DefaultPos: v(450.0, 10.0, -350.0)},    // Purgatory
 	3:  {MinX: -500, MaxX: 1600, MinZ: -800, MaxZ: 1000, MinGroundY: -1.0, DefaultPos: v(366.6, 15.9, -261.5)}, // Bermuda Remastered
 	4:  {MinX: -600, MaxX: 600, MinZ: -600, MaxZ: 600, MinGroundY: 0.0, DefaultPos: v(0.0, 5.0, 0.0)},          // Kalahari
 	5:  {MinX: -700, MaxX: 700, MinZ: -700, MaxZ: 700, MinGroundY: 0.0, DefaultPos: v(0.0, 5.0, 0.0)},          // Alpine
 	7:  {MinX: -200, MaxX: 200, MinZ: -200, MaxZ: 200, MinGroundY: 7.0, DefaultPos: v(63.25, 11.51, 16.43)},    // AlphaIsland (Training)
-	19: {MinX: -400, MaxX: 600, MinZ: -400, MaxZ: 600, MinGroundY: 0.0, DefaultPos: v(220.0, 2.5, -100.0)},    // Lone Wolf Iron Cage
+	19: {MinX: -400, MaxX: 600, MinZ: -400, MaxZ: 600, MinGroundY: 0.0, DefaultPos: v(220.0, 2.5, -100.0)},     // Lone Wolf Iron Cage
 }
 
 // ValidateAndClampSpawnPoint ensures the position is within map boundaries and above minimum ground level.
@@ -135,23 +136,6 @@ func ValidateAndClampSpawnPoint(mapID uint32, pos message.Vec3) (message.Vec3, b
 	}
 
 	return pos, true
-}
-
-
-
-// ──────────────────────────────────────────────────────────────────────────────
-// Lone Wolf 1v1 — Iron Cage arenas (ADSpace1V1SpawnPoints / ADS1v1SpawnAreaFence)
-// Three Iron Cage variants on Bermuda, each with a Red/Blue spawn 40 m apart.
-// Fence0 = Red team (faction 0), Fence1 = Blue team (faction 1).
-// Source: dump_split/ADSpace1V1SpawnPoints field transforms.
-// ──────────────────────────────────────────────────────────────────────────────
-var loneWolfArenas = []csArena{
-	// Cage A — near Clock Tower area
-	{"ironCageA", 100, v(220.0, 2.5, -100.0), v(220.0, 2.5, -140.0)},
-	// Cage B — near Factory Industrial area
-	{"ironCageB", 101, v(420.0, 16.2, -255.0), v(420.0, 16.2, -295.0)},
-	// Cage C — near Peak / Observatory area
-	{"ironCageC", 102, v(-135.0, 30.5, 360.0), v(-135.0, 30.5, 400.0)},
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -207,7 +191,25 @@ var csArenas = []csArena{
 	{"riverside", 11, v(601.9, 14.2, 494.5), v(509.6, 14.2, 494.5)},
 }
 
-var spawnRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+// lockedSource lets the match loops share one generator.
+type lockedSource struct {
+	mu  sync.Mutex
+	src rand.Source
+}
+
+func (l *lockedSource) Int63() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.src.Int63()
+}
+
+func (l *lockedSource) Seed(seed int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.src.Seed(seed)
+}
+
+var spawnRand = rand.New(&lockedSource{src: rand.NewSource(time.Now().UnixNano())})
 
 func allArenas() []csArena { return csArenas } // returns the full list of spawn arenas (for testing / debug)
 
@@ -234,11 +236,6 @@ func (m *Match) nextArena() csArena {
 	a := available[spawnRand.Intn(len(available))]
 	m.arenasUsed[a] = true
 	return a
-}
-
-// nextLoneWolfArena picks a random Lone Wolf Iron Cage arena.
-func nextLoneWolfArena() csArena {
-	return loneWolfArenas[spawnRand.Intn(len(loneWolfArenas))]
 }
 
 // spawnFor returns the (position, facing) for a faction in this arena: faction 0

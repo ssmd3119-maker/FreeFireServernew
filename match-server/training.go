@@ -337,6 +337,7 @@ func (m *Match) runTraining() {
 		select {
 		case fn := <-m.mailbox:
 			fn()
+			m.flushHP(time.Now())
 		case <-t.C:
 			now := time.Now()
 			if len(m.players) == 0 {
@@ -359,6 +360,7 @@ func (m *Match) runTraining() {
 				lastClock = now
 			}
 			m.streamMovement()
+			m.refreshInGame(now)
 			for _, p := range m.players {
 				p.stepSkill(now) // active-skill HoT + StopEffecting + cooldown RefreshCD (skill.go)
 			}
@@ -446,9 +448,10 @@ func (m *Match) bindAllTraining() {
 }
 
 func (m *Match) sendTrainingPRI() {
+	pri := m.priPayload()
 	for _, recv := range m.players {
 		if recv.out != nil {
-			recv.sendVar(packet.CmdPRISync, m.priPayload(), 1)
+			recv.sendVar(packet.CmdPRISync, pri, 1)
 		}
 	}
 }
@@ -733,17 +736,17 @@ func (s *session) handleTrainingEnterShop(p *packet.Packet) {
 	case 1003: // Throwables & Utility crate
 		items = []trainingShopEntry{
 			// Grenades (Category 20)
-			{ID: 601, Category: 20},  // Frag Grenade
-			{ID: 602, Category: 20},  // Smoke Grenade
-			{ID: 603, Category: 20},  // Flashbang
+			{ID: 601, Category: 20}, // Frag Grenade
+			{ID: 602, Category: 20}, // Smoke Grenade
+			{ID: 603, Category: 20}, // Flashbang
 
 			// Gloo Wall (Category 21)
 			{ID: 1201, Category: 21}, // Gloo Wall
 
 			// Medkits & Healing (Category 22)
-			{ID: 201, Category: 22},  // Medkit
-			{ID: 203, Category: 22},  // Inhaler
-			{ID: 204, Category: 22},  // Super Medkit
+			{ID: 201, Category: 22}, // Medkit
+			{ID: 203, Category: 22}, // Inhaler
+			{ID: 204, Category: 22}, // Super Medkit
 		}
 	default:
 		// Full fallback catalogue

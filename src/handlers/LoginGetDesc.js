@@ -16,9 +16,13 @@
 
 const loginDesc = require('./_loginDescData');
 const { characterSkillBase } = require('./_shared');
+const events = require('../events');
+const { descriptions } = require('./_gachaData');
 
 function handler(reqObj, ctx) {
   const out = { ...loginDesc };
+  out.activity_res = { ...loginDesc.activity_res, activity_descs: events.activityDescs() };
+  out.gacha_res = { ...loginDesc.gacha_res, gacha_desc_list: descriptions() };
   const account = ctx && ctx.account;
   const profiles = account && account.profile && Array.isArray(account.profile.profiles)
     ? account.profile.profiles

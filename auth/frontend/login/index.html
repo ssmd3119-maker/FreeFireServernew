@@ -175,6 +175,13 @@
         animation: slideDown 0.3s var(--lg-ease);
       }
 
+      .alert-banner.success {
+        display: flex;
+        background: var(--lg-success-bg);
+        border: 1px solid var(--lg-success-border);
+        color: var(--lg-success);
+      }
+
       .alert-banner.error {
         display: flex;
         background: var(--lg-danger-bg);
@@ -577,11 +584,18 @@
       }
 
       var params = new URLSearchParams(window.location.search);
-      if (params.get("error") === "invalid") {
-        var b = document.getElementById("alertBanner");
-        b.className = "alert-banner error";
-        document.getElementById("alertMessage").textContent =
-          "Invalid email or password.";
+      var notice =
+        params.get("registered") === "1"
+          ? ["success", "Account created. You can sign in now."]
+          : params.get("error") === "locked"
+            ? ["error", "Too many failed attempts. Try again in 15 minutes."]
+            : params.get("error")
+              ? ["error", "Invalid email or password."]
+              : null;
+      if (notice) {
+        document.getElementById("alertBanner").className =
+          "alert-banner " + notice[0];
+        document.getElementById("alertMessage").textContent = notice[1];
       }
 
       var oauthAttr = document.body.getAttribute("data-oauth");

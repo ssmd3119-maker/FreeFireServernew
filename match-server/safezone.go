@@ -83,17 +83,29 @@ func (s *session) broadcastZone() {
 			return
 		}
 		// BR Fight phase: replay the live multi-phase zone state.
-		phaseIdx := byte(m.brZonePhaseIdx)
-		spanFlag := message.ZoneWaiting
-		if m.zoneShrink {
-			spanFlag = message.ZoneShrinking
+		now := time.Now()
+		phase := brPhaseAt(m.currentMapID(), m.brZonePhaseIdx)
+		center, outer, span, left := m.zoneCenter, m.zoneOuterR, message.ZoneWaiting, m.zoneWaitEnd.Sub(now)
+		if m.zoneShrink { // the client lerps from "now", so start it at the current radius
+			span = message.ZoneShrinking
+			outer = lerpRadiusWithDur(m.zoneOuterR, m.zoneInnerR, now.Sub(m.zoneShrinkStart), phase.ShrinkDur)
+			center = lerpCenter(m.zoneCenter, m.zoneNext, now.Sub(m.zoneShrinkStart), phase.ShrinkDur)
+			left = m.zoneShrinkStart.Add(phase.ShrinkDur).Sub(now)
 		}
-		s.sendZone(phaseIdx, m.zoneCenter, m.zoneOuterR, m.zoneCenter, m.zoneInnerR, spanFlag, zoneWaitDur)
+		s.sendZoneTo(byte(m.brZonePhaseIdx), center, outer, m.zoneNext, m.zoneInnerR, span, max(left, 0))
 		return
 	}
 	center, outerR := s.zoneGeometry()
 	innerR := outerR * zoneInnerRatio
 	s.sendZone(byte(s.match.round), center, outerR, center, innerR, message.ZoneWaiting, zoneWaitDur)
+}
+
+// sendZoneTo is sendZone for this player only (a rejoin must not redraw everyone's circle).
+func (s *session) sendZoneTo(stage byte, outer message.Vec3, outerR float64, inner message.Vec3, innerR float64, timeSpan byte, dur time.Duration) {
+	nowMs := uint32(max(time.Since(s.match.matchStart), 0).Milliseconds())
+	endMs := nowMs + uint32(dur.Milliseconds())
+	s.sendDataLog(packet.CmdSafeZoneChange, message.SafeZoneChange(stage, outer, outerR, inner, innerR, timeSpan, nowMs, endMs),
+		fmt.Sprintf("cmd=117 SafeZone (rejoin) stage=%d span=%d r=%.0f->%.0f end=%dms", stage, timeSpan, outerR, innerR, endMs))
 }
 
 func (s *session) sendZone(stage byte, outer message.Vec3, outerR float64, inner message.Vec3, innerR float64, timeSpan byte, dur time.Duration) {
@@ -133,6 +145,15 @@ func lerpRadiusWithDur(outer, inner float64, elapsed, dur time.Duration) float64
 		return inner
 	}
 	return outer + (inner-outer)*t
+}
+
+// lerpCenter moves the circle's centre from one circle to the next as it shrinks.
+func lerpCenter(from, to message.Vec3, elapsed, dur time.Duration) message.Vec3 {
+	t := 1.0
+	if dur > 0 {
+		t = max(0, min(elapsed.Seconds()/dur.Seconds(), 1))
+	}
+	return message.Vec3{X: from.X + (to.X-from.X)*t, Y: from.Y, Z: from.Z + (to.Z-from.Z)*t}
 }
 
 // dist2D returns the horizontal distance between two world points.

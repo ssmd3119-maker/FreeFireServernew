@@ -21,16 +21,23 @@
 
 const { resolveOpenId } = require('./_authIdentity');
 const { getRepo } = require('../db/repo');
+const gate = require('./_authGate');
 const { DEFAULT_REGION, TOKEN_TTL, nowSecs, newToken, serverUrl } = require('./_shared');
 
 async function handleMajorLogin(reqObj, ctx) {
   const openId = await resolveOpenId(reqObj);
+  const gated = await gate.runLoginGate(reqObj, openId);
+  if (gated) return gate.reject(ctx, gated);
+
   const account = await getRepo().getByOpenId(openId);
   if (!account) {
     ctx.logger.info(`[login] MajorLogin open_id=${openId} -> 404 (not registered, client will register)`);
     ctx.res.status(404).type('text/plain').end();
     return undefined;
   }
+
+  const banned = await gate.checkBan(openId, account);
+  if (banned) return gate.reject(ctx, banned, account.uid);
 
   const token = newToken();
   account.token = token;

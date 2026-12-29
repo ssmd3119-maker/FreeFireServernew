@@ -62,6 +62,27 @@ func (m *Match) priPayloadFor(viewer *session) []byte {
 			SpeedScale: m.settings.speedScale, JumpScale: m.settings.jumpScale,
 		})})
 	}
+	if !m.training {
+		for _, b := range m.bots {
+			if m.entityHP(b.entity) == 0 {
+				continue
+			}
+			var bScore uint16
+			if b.team <= 2 { // BR bots play on a third team and have no round score
+				bScore = message.PackScore(m.teamScore[b.team-1], m.teamScore[2-b.team])
+			}
+			fireState := byte(0)
+			if b.firing {
+				fireState = 2
+			}
+			ents = append(ents, message.PRIEntity{RepID: b.repID, Block: message.PRIHPBlock(message.PRIState{
+				CurHP: m.entityHP(b.entity), MaxHP: m.settings.maxHP, Score: bScore, Faction: b.faction,
+				Kills: capByte(m.kills[b.entity]), Deaths: capByte(m.deaths[b.entity]), Damage: m.damage[b.entity],
+				FireState:  fireState,
+				SpeedScale: m.settings.speedScale, JumpScale: m.settings.jumpScale,
+			})})
+		}
+	}
 	return message.SyncPRI(ents)
 }
 
@@ -92,6 +113,14 @@ func (s *session) resyncWallsPri() []byte {
 	return message.SyncPRI(ents)
 }
 
+// clearGroundLoot removes every loot box of the last round, for every player.
+func (m *Match) clearGroundLoot() {
+	for id := range m.containers {
+		m.broadcastAll(packet.CmdDelContainer, message.DelContainer(id, message.ContainerDynamic))
+	}
+	m.containers = map[uint16]*container{}
+}
+
 // sendStartingLoadout gives the player their initial inventory at match start (seeding
 // the economy). See giveLoadout.
 func (s *session) sendStartingLoadout() { s.giveLoadout(true) }
@@ -120,13 +149,6 @@ func (s *session) giveLoadout(resetCoins bool) {
 	for uid := range s.clientUIDs {
 		stale = append(stale, uid)
 	}
-	// Snapshot + clear any ground-loot boxes so a respawn/round-reset wipes stale containers
-	// (the round world resets); each id gets a cmd 228 DelContainer below.
-	var staleBoxes []uint16
-	for id := range s.match.containers {
-		staleBoxes = append(staleBoxes, id)
-	}
-	s.match.containers = map[uint16]*container{}
 	uspUID := s.nextUID()
 	medkitID := s.nextUID()
 	uspMag := loadedMagFor(uspData, SkinForWeapon(uspData, s.player.Slots)) // loaded magazine (incl. auto-magazine boost)
@@ -138,7 +160,7 @@ func (s *session) giveLoadout(resetCoins bool) {
 	}
 	s.weapons = map[byte]csWeapon{}
 	s.clientUIDs = map[uint32]lootItem{ // medkits always; the USP is added below unless NoLoadout
-		medkitID: {unique: medkitID, data: medkitData, count: 2, runtime: 2},
+		medkitID: {unique: medkitID, data: medkitData, count: startMedkits, runtime: startMedkits},
 	}
 	isTraining := false
 	if isTraining {
@@ -146,7 +168,7 @@ func (s *session) giveLoadout(resetCoins bool) {
 	}
 
 	inv := []message.InvItem{
-		{Unique: medkitID, Data: medkitData, Count: 10, Runtime: 10},
+		{Unique: medkitID, Data: medkitData, Count: startMedkits, Runtime: startMedkits},
 	}
 	var uspAttach []message.InvItem
 	var uspEquips []attachEquip
@@ -183,10 +205,6 @@ func (s *session) giveLoadout(resetCoins bool) {
 	if len(stale) > 0 { // wipe the previous loadout FIRST so the respawn starts fresh (USP only)
 		s.sendDataLog(packet.CmdRemoveInventoryList, message.RemoveInventoryList(s.player.EntityID, stale),
 			fmt.Sprintf("cmd=327 RemoveInventoryList (clear %d stale items)", len(stale)))
-	}
-	for _, id := range staleBoxes { // remove stale ground boxes so they vanish on respawn/reset — for EVERY player (the boxes are shared world state)
-		s.match.broadcastData(packet.CmdDelContainer, message.DelContainer(id, message.ContainerDynamic),
-			fmt.Sprintf("cmd=228 DelContainer box=%d (loadout reset)", id))
 	}
 	body := message.SyncInventory(s.player.EntityID, inv, uspAttach, equip, onHand)
 	s.match.broadcastData(packet.CmdSyncInventory, body, "cmd=174 SyncInventory (USP + ammo) -> all (remotes render the held weapon + skin)")
@@ -270,7 +288,7 @@ func (s *session) reissueLoadout() {
 	if medUID == 0 {
 		medUID = s.nextUID()
 	}
-	s.clientUIDs[medUID] = lootItem{unique: medUID, data: medkitData, count: 2, runtime: 2}
+	s.trackItem(lootItem{unique: medUID, data: medkitData, count: 2, runtime: 2})
 	inv = append(inv, message.InvItem{Unique: medUID, Data: medkitData, Count: 2, Runtime: 2})
 
 	equip := append([]message.Equipment(nil), s.equipment...)
@@ -307,8 +325,11 @@ func (s *session) bindPRIs() {
 	if m.botEntity != 0 { // no bot to bind once it's retired (a 2nd human joined)
 		entries = append(entries, message.BindEntry{RepID: botRepID, EntityType: message.BindEntityPlayer, EntityGameID: m.botEntity})
 	}
+	for _, b := range m.bots {
+		entries = append(entries, message.BindEntry{RepID: b.repID, EntityType: message.BindEntityPlayer, EntityGameID: b.entity})
+	}
 	s.sendDataLog(packet.CmdBindPRI, message.BindPRI(entries),
-		fmt.Sprintf("cmd=118 BindPRI self ent=%#x (+%d humans, bot=%#x)", s.entityID, len(m.players)-1, m.botEntity))
+		fmt.Sprintf("cmd=118 BindPRI self ent=%#x (+%d humans, bot=%#x, aiBots=%d)", s.entityID, len(m.players)-1, m.botEntity, len(m.bots)))
 }
 
 // bindAll re-sends every human's BindPRI (each self-first) — used when the roster changes on a join

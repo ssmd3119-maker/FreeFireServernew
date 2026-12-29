@@ -24,6 +24,8 @@
 const crypto = require('crypto');
 const config = require('../../config/default');
 const { applySpecialAccount } = require('./_specialAccount');
+const { state: brState } = require('./_brRanking');
+const { normalize: csState } = require('./_boRanking');
 const { ensureCurrentBadge, CURRENT_BADGE_ID } = require('../ep/badges');
 
 // --- constants -------------------------------------------------------------
@@ -52,7 +54,11 @@ function randInt(n) {
 // --- request / transport helpers -------------------------------------------
 
 function serverUrl(ctx) {
-  // Explicit override wins (e.g. behind a proxy / fixed public URL).
+  // Explicit env override wins, then config/tunnels.json (hot-reloaded on change).
+  if (process.env.SERVER_URL) return process.env.SERVER_URL;
+  const { getTunnels, normalizeUrl } = require('../../config/tunnels');
+  const t = getTunnels();
+  if (t.main) return normalizeUrl(t.main, false);
   if (config.protocol && config.protocol.serverUrl) return config.protocol.serverUrl;
   // Otherwise derive from the host the client connected on, but swap the port to
   // the MAIN server's port. This redirects the client off the login server
@@ -119,6 +125,25 @@ function buildSelectedItems(acc) {
   return out;
 }
 
+/**
+ * external_id as other players see it: same 32-hex format and unique per player, but a one-way hash,
+ * because the real open_id is the login identity. Never empty: the client may use it as a key.
+ */
+function publicExternalId(acc) {
+  if (!acc.open_id) return '';
+  return crypto.createHash('sha256').update(`external:${acc.open_id}`).digest('hex').slice(0, 32);
+}
+
+/** Both ladders of an account, as AccountInfoBasic / AccountInfoWithPresence carry them. */
+function rankFields(acc) {
+  const br = brState(acc);
+  const cs = csState({ ...acc });
+  return {
+    rank: br.rank, ranking_points: br.ranking_points, max_rank: br.max_rank, max_ranking_points: br.max_ranking_points,
+    cs_rank: cs.rank, cs_ranking_points: cs.ranking_points, cs_max_rank: cs.max_rank
+  };
+}
+
 /** Build an `AccountInfoBasic` plain object from an account document. (ported_0) */
 function buildAccountInfoBasic(acc) {
   const badgeState = ensureCurrentBadge(acc);
@@ -128,7 +153,7 @@ function buildAccountInfoBasic(acc) {
     account_id: acc.uid || acc.account_id || 0,
     account_type: acc.account_type || 0,
     nickname: acc.nickname || '',
-    external_id: acc.open_id || '',
+    external_id: publicExternalId(acc),
     region: DEFAULT_REGION,
     level: acc.level || 1,
     exp: acc.exp || 0,
@@ -138,8 +163,7 @@ function buildAccountInfoBasic(acc) {
     banner_id: si.banner_id || 0,
     head_pic: si.head_pic || 0,
     clan_name: clan.name || acc.clan_name || '',
-    rank: acc.rank || 1,
-    ranking_points: acc.ranking_points || 0,
+    ...rankFields(acc),
     role: acc.role || 0,
     has_elite_pass: !!acc.elite_pass,
     badge_cnt: badgeState.currentCount,
@@ -175,7 +199,7 @@ function accountToBasic(acc) {
     account_id: acc.uid,
     account_type: acc.account_type || 0,
     nickname: acc.nickname || '',
-    external_id: acc.open_id || '',
+    external_id: publicExternalId(acc),
     region: acc.region || '',
     level: acc.level || 1,
     exp: acc.exp || 0,
@@ -185,8 +209,7 @@ function accountToBasic(acc) {
     banner_id: si.banner_id,
     head_pic: si.head_pic,
     clan_name: (acc.clan && acc.clan.name) || acc.clan_name || '',
-    rank: acc.rank || 1,
-    ranking_points: acc.ranking_points || 0,
+    ...rankFields(acc),
     role: (acc.clan && acc.clan.role && acc.clan.role !== 'none' ? 1 : 0),
     has_elite_pass: !!acc.elite_pass,
     badge_cnt: badgeState.currentCount,
@@ -211,7 +234,7 @@ function accountToPresence(acc, now) {
     account_id: acc.uid,
     account_type: acc.account_type || 1,
     nickname: acc.nickname || '',
-    external_id: acc.open_id || '',
+    external_id: publicExternalId(acc),
     external_name: '',
     external_type: acc.open_id_type ? Number(acc.open_id_type) || 0 : 0,
     region: acc.region || '',
@@ -219,8 +242,7 @@ function accountToPresence(acc, now) {
     level: acc.level || 1,
     exp: acc.exp || 0,
     update_time: now,
-    rank: acc.rank || 1,
-    ranking_points: acc.ranking_points || 0,
+    ...rankFields(acc),
     banner_id: si.banner_id || 901000036,
     head_pic: si.head_pic || 902000011,
     clan_name: (acc.clan && acc.clan.name) || acc.clan_name || '',
@@ -511,6 +533,8 @@ module.exports = {
   serverUrl,
   requireAccount,
   // response builders
+  rankFields,
+  publicExternalId,
   buildSelectedItems,
   buildAccountInfoBasic,
   accountToBasic,

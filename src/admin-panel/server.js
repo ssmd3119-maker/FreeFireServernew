@@ -4,48 +4,55 @@ require('dotenv').config();
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
+require('express-async-errors'); // a failed handler answers 500 instead of stopping the process
 const { startServer } = require('../servers/_start');
 const { getRepo } = require('../db/repo');
 const { getBus } = require('../bus/instance');
 const { lookup } = require('../protocol/protos');
 const { AdminCore } = require('../admin/core');
 const rooms = require('../tcp/rooms');
+const br = require('../handlers/_brRanking');
+const cs = require('../handlers/_boRanking');
 const { ECustomRoom } = require('../tcp/protocol');
 const logger = require('../logger');
 
 const app = express();
 app.disable('x-powered-by');
+// Behind the tunnel the visitor's address arrives in X-Forwarded-For.
+if (process.env.TRUST_PROXY) app.set('trust proxy', /^(true|1)$/i.test(process.env.TRUST_PROXY) ? 1 : process.env.TRUST_PROXY);
 app.set('etag', false);
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: false, limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
 
-const PRIMARY_ADMIN = process.env.ADMIN_USERNAME || 'KyzeDev';
-const PRIMARY_PASS = process.env.ADMIN_PASSWORD || 'KyzeDev2026';
+// No built-in credentials: refuse to start without real ones.
+for (const name of ['ADMIN_USERNAME', 'ADMIN_PASSWORD', 'ADMIN_SESSION_SECRET']) {
+  if (!process.env[name] || /^change-me/i.test(process.env[name])) {
+    logger.error(`[admin] ${name} is not set; refusing to start`);
+    process.exit(1);
+  }
+}
+const PRIMARY_ADMIN = process.env.ADMIN_USERNAME;
+const PRIMARY_PASS = process.env.ADMIN_PASSWORD;
 const USERNAME = PRIMARY_ADMIN;
 const PASSWORD = PRIMARY_PASS;
-const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || 'change-me-admin-session-secret';
+const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET;
 const SESSION_TTL_SEC = 8 * 60 * 60;
 
 function isValidAdmin(user, pass) {
   const u = String(user || '').trim().toLowerCase();
   const p = String(pass || '');
   if (!u || !p) return false;
-  if (u === PRIMARY_ADMIN.toLowerCase() && (p === PRIMARY_PASS || p === 'MLSVF' || p === 'KyzeDev2026')) {
+  const digest = (v) => crypto.createHash('sha256').update(v).digest();
+  if (u === PRIMARY_ADMIN.toLowerCase() && crypto.timingSafeEqual(digest(p), digest(PRIMARY_PASS))) {
     return PRIMARY_ADMIN;
-  }
-  if (u === 'kyzedev' && (p === PRIMARY_PASS || p === 'KyzeDev2026' || p === 'MLSVF')) {
-    return 'KyzeDev';
-  }
-  if (u === 'mlsvf' && (p === 'MLSVF' || p === PRIMARY_PASS)) {
-    return 'MLSVF';
   }
   return null;
 }
 
 function isValidAdminUser(user) {
   const u = String(user || '').trim().toLowerCase();
-  return u === PRIMARY_ADMIN.toLowerCase() || u === 'kyzedev' || u === 'mlsvf';
+  return u === PRIMARY_ADMIN.toLowerCase();
 }
 
 function b64url(buf) { return Buffer.from(buf).toString('base64url'); }
@@ -101,14 +108,17 @@ function itemsClean(items) {
     item_sub_type: clamp(x?.item_sub_type,0,0xffffffff)
   })).filter(x=>x.id>0 && x.cnt>0);
 }
+function csSummary(a) {
+  const s=cs.normalize({uid:a.uid,bo_ranking:a.bo_ranking,cs_ranking:a.cs_ranking,bo_rank:a.bo_rank,bo_star:a.bo_star});
+  return {rank:s.rank,star:s.star,points:s.ranking_points,wins:s.wins,games:s.games_played};
+}
 function summary(a) {
   return {
     uid:Number(a.uid||a.account_id), nickname:a.nickname||'', level:Number(a.level||0),
     region:a.region||process.env.SERVER_REGION||'ME', gems:Number(a.gems||0), coins:Number(a.coins||0),
     exp:Number(a.exp||0), role:Number(a.role||0), banned:a.banned===true,
     online:false, mail_count:Array.isArray(a.mails)?a.mails.length:0,
-    ep_challenges:a.ep_challenges||{}, bo_ranking:a.bo_ranking||{},
-    cs_ranking:a.cs_ranking||{}, rank:Number(a.rank||0),
+    ep_challenges:a.ep_challenges||{}, br:br.state(a), cs:csSummary(a),
     inventory_count:Array.isArray(a.backpack?.items)?a.backpack.items.length:0
   };
 }
@@ -177,11 +187,25 @@ async function redisRooms() {
   return out.sort((a,b)=>Number(a.id)-Number(b.id));
 }
 
+// Links from this panel to the public website, wherever it is hosted now.
+app.get('/go/:page(home|login|download)',(req,res)=>res.redirect((process.env.PUBLIC_WEB_URL||'').replace(/\/+$/,'')+(req.params.page==='home'?'/':'/'+req.params.page)));
 app.get('/health',(_q,res)=>res.json({status:'ok',server:'admin'}));
+// Max 8 failed sign-ins per address in 15 minutes.
+const loginFails = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000, LOGIN_MAX = 8;
+setInterval(() => { const t = Date.now(); for (const [k, v] of loginFails) if (v.until < t) loginFails.delete(k); }, 60_000).unref();
 app.post('/api/login',(req,res)=>{
+  const seen = loginFails.get(req.ip);
+  if (seen && seen.until > Date.now() && seen.n >= LOGIN_MAX) {
+    return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  }
   const authenticated = isValidAdmin(req.body?.username, req.body?.password);
-  if(!authenticated)
+  if(!authenticated) {
+    const n = seen && seen.until > Date.now() ? seen.n + 1 : 1;
+    loginFails.set(req.ip, { n, until: Date.now() + LOGIN_WINDOW_MS });
     return res.status(401).json({error:'Invalid username or password'});
+  }
+  loginFails.delete(req.ip);
   res.setHeader('Set-Cookie',`ff_admin_session=${encodeURIComponent(makeSession(authenticated))}; Path=/; Max-Age=${SESSION_TTL_SEC}; HttpOnly; SameSite=Strict`);
   res.json({ok:true, username: authenticated});
 });
@@ -189,7 +213,12 @@ app.post('/api/logout',(_q,res)=>{res.setHeader('Set-Cookie','ff_admin_session=;
 app.get('/api/me',auth,(req,res)=>res.json({username: req.adminUser || PRIMARY_ADMIN}));
 
 app.get('/api/dashboard',auth,async(_q,res)=>res.json({stats:await core.stats()}));
-app.get('/api/online',auth,async(_q,res)=>res.json({online:await core.online()}));
+app.get('/api/online',auth,async(_q,res)=>{
+  const list=await core.online(), ids=list.map(x=>x.uid), bus=getBus();
+  const playing=bus?await bus.getMany('ingame:',ids).catch(()=>({})):{};
+  const names=new Map((ids.length?await getRepo().getByIds(ids):[]).map(a=>[Number(a.uid),a]));
+  res.json({online:list.map(x=>({...x,nickname:names.get(x.uid)?.nickname||'',level:Number(names.get(x.uid)?.level||0),in_match:playing[x.uid]!=null}))});
+});
 app.get('/api/accounts',auth,async(req,res)=>res.json({accounts:(await findAccounts(req.query.q)).map(a=>summary(a))}));
 app.get('/api/accounts/:uid',auth,async(req,res)=>{
   const uid=int(req.params.uid); const a=await getRepo().getById(uid);
@@ -211,16 +240,17 @@ app.post('/api/player/update',auth,async(req,res)=>{
     else a[k]=clamp(req.body[k],0,0x7fffffff);
   }
   if(req.body.banned!==undefined){a.banned=!!req.body.banned;a.ban_reason=a.banned?String(req.body.ban_reason||'admin'):null;}
-  if(req.body.rank!==undefined)a.rank=clamp(req.body.rank,0,999);
-  if(req.body.cs_rank!==undefined)a.cs_rank=clamp(req.body.cs_rank,0,999);
-  if(req.body.cs_ranking_points!==undefined)a.cs_ranking_points=clamp(req.body.cs_ranking_points,0,999999);
-  if(req.body.bo_ranking && typeof req.body.bo_ranking==='object'){
-    a.bo_ranking={...(a.bo_ranking||{}),...req.body.bo_ranking};
-    if(a.bo_ranking.rank!=null)a.bo_ranking.rank=clamp(a.bo_ranking.rank,0,999);
-    if(a.bo_ranking.ranking_points!=null)a.bo_ranking.ranking_points=clamp(a.bo_ranking.ranking_points,0,999999);
-    if(a.bo_ranking.stars!=null)a.bo_ranking.stars=clamp(a.bo_ranking.stars,0,999);
+  // BR: the points decide the rank. CS: rank and stars decide the points.
+  if(req.body.br_points!==undefined){
+    a.ranking_points=clamp(req.body.br_points,1,99999); a.rank=br.rankFromPoints(a.ranking_points);
+    a.max_rank=a.rank; a.max_ranking_points=a.ranking_points;
   }
-  if(req.body.cs_ranking && typeof req.body.cs_ranking==='object')a.cs_ranking={...(a.cs_ranking||{}),...req.body.cs_ranking};
+  if(req.body.cs_rank!==undefined||req.body.cs_star!==undefined){
+    const s=cs.normalize(a);
+    const rank=clamp(req.body.cs_rank??s.rank,cs.MIN_RANK,cs.MAX_RANK);
+    a.bo_ranking={...s,rank,star:clamp(req.body.cs_star??s.star,0,999),max_rank:rank};
+    cs.normalize(a);
+  }
   if(req.body.ep_challenges && typeof req.body.ep_challenges==='object')a.ep_challenges=req.body.ep_challenges;
   if(req.body.selected_items && typeof req.body.selected_items==='object')a.selected_items={...(a.selected_items||{}),...req.body.selected_items};
   await repo.save(a); await publishUpdated(uid,['account']);
@@ -301,6 +331,11 @@ app.post('/api/rooms/dismiss',auth,async(req,res)=>{
   }catch(e){res.status(400).json({error:e.message});}
 });
 
+app.use('/api',(_q,res)=>res.status(404).json({error:'Not found'}));
+app.use((err,_req,res,_next)=>{
+  logger.error(`[admin] ${err.stack||err}`);
+  if(!res.headersSent)res.status(err.status||500).json({error:err.status&&err.status<500?err.message:'Server error'});
+});
 app.get('*',(_q,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
 const port=Number(process.env.ADMIN_PORT||3004);
 startServer(app,port,'admin');

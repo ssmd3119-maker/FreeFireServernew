@@ -8,6 +8,7 @@
 // tcp/matchmaker.js) — exactly one is the ACTIVE processor and the rest stand by, taking
 // over automatically if it dies. No SPOF. Requires REDIS_URL; needs DATABASE_URL to build
 // prepare_tokens with real cosmetics (else getById returns null).
+require('dotenv').config();
 const logger = require('../logger');
 const config = require('../../config/default');
 const matchmaker = require('../tcp/matchmaker');

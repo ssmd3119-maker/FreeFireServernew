@@ -305,47 +305,54 @@ function totalStarsToStarInRank(totalStars) {
 
 
 
-// BO-RATING ladder (custom server mode), deliberately separate from standard CS.
-// Standard Free Fire CS ranks above remain 1..21; this ladder uses IDs 5..25.
-const BO_RANK_MIN = 5;
-const BO_RANK_MAX = 25;
-const BO_STARS_PER_RANK = 5;
+// CS RANKED ladder (game_mode 15 / match_mode 6). `ranking_points` is the total number of stars since
+// Bronze I: the client shows `ranking_points - LowerBound(rank)` stars, with the rank sizes of
+// getStarsToRankUp above. A player starts at BO_START_RANK with 0 stars, gets one star per victory and
+// never loses stars. Heroic (19) is the last rank and collects stars without a limit.
+const CS_SEASON_ID = 6; // must equal cs_ranking_res.season_info.id in the login description
+const BO_RANK_MIN = 1;
+const BO_START_RANK = 5;
+const BO_RANK_MAX = 19;
 
-function normalizeBORank(rank, fallback = BO_RANK_MIN) {
+const CS_LOWER_BOUNDS = [0, 0];
+for (let r = 2; r <= BO_RANK_MAX; r++) CS_LOWER_BOUNDS[r] = CS_LOWER_BOUNDS[r - 1] + getStarsToRankUp(r - 1);
+
+function csLowerBound(rank) {
+  return CS_LOWER_BOUNDS[normalizeBORank(rank)];
+}
+
+function normalizeBORank(rank, fallback = BO_START_RANK) {
   const value = Number(rank);
   return Math.max(BO_RANK_MIN, Math.min(BO_RANK_MAX,
     Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback));
 }
 
-function normalizeBOStars(star) {
+function normalizeBOStars(star, rank = BO_START_RANK) {
   const value = Number(star);
-  return Math.max(0, Math.min(BO_STARS_PER_RANK - 1,
+  return Math.max(0, Math.min(getStarsToRankUp(rank) - 1,
     Number.isFinite(value) ? Math.trunc(value) : 0));
 }
 
 function boRankingPoints(rank, star) {
-  return (normalizeBORank(rank) - BO_RANK_MIN) * BO_STARS_PER_RANK + normalizeBOStars(star);
+  return csLowerBound(rank) + normalizeBOStars(star, normalizeBORank(rank));
 }
 
 function advanceBORank(rank, star, win) {
-  let nextRank = normalizeBORank(rank);
-  let nextStar = normalizeBOStars(star);
+  const from = normalizeBORank(rank);
+  let nextRank = from;
+  let nextStar = normalizeBOStars(star, from);
   if (win) {
-    if (nextRank < BO_RANK_MAX) {
-      nextStar += 1;
-      if (nextStar >= BO_STARS_PER_RANK) {
-        nextRank += 1;
-        nextStar = 0;
-      }
-    } else {
-      nextStar = Math.min(BO_STARS_PER_RANK - 1, nextStar + 1);
+    nextStar += 1;
+    if (nextRank < BO_RANK_MAX && nextStar >= getStarsToRankUp(nextRank)) {
+      nextRank += 1;
+      nextStar = 0;
     }
   }
   return {
     rank: nextRank,
     star: nextStar,
     ranking_points: boRankingPoints(nextRank, nextStar),
-    promoted: nextRank > normalizeBORank(rank)
+    promoted: nextRank > from
   };
 }
 
@@ -361,9 +368,11 @@ module.exports = {
   totalStarsToRank,
   totalStarsToStarInRank,
   starsToFlatRank,
+  CS_SEASON_ID,
   BO_RANK_MIN,
+  BO_START_RANK,
   BO_RANK_MAX,
-  BO_STARS_PER_RANK,
+  csLowerBound,
   normalizeBORank,
   normalizeBOStars,
   boRankingPoints,

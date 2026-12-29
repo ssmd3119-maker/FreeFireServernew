@@ -10,6 +10,8 @@
 //     BIGINT unix-seconds; the callers do numeric `now > access_expiry` compares),
 //   - renovation is a real boolean.
 
+const { changeBalance: changeWalletBalance } = require('./wallet');
+
 // The columns exposed to callers (== the Mongo AUTH_PROJECTION).
 const SELECT_COLS =
   'open_id, uid, dc_id, dc_handle, dc_email, access_token, refresh_token, ' +
@@ -77,6 +79,15 @@ function createGuestsRepoPg({ pool, schema }) {
 
   async function findByOpenId(openId) {
     return one(`SELECT ${SELECT_COLS} FROM ${T} WHERE open_id = $1`, [openId]);
+  }
+
+  async function findByUid(uid) {
+    if (!/^\d{1,18}$/.test(String(uid))) return null;
+    return one(`SELECT ${SELECT_COLS} FROM ${T} WHERE uid = $1::bigint`, [String(uid)]);
+  }
+
+  async function changeBalance(opts) {
+    return changeWalletBalance(pool, opts);
   }
 
   async function findByAccessToken(token) {
@@ -147,7 +158,7 @@ function createGuestsRepoPg({ pool, schema }) {
     await pool.query(
       `UPDATE ${T} SET
          access_token = $2, refresh_token = $3, access_expiry = $4, refresh_expiry = $5,
-         create_time = $6, last_login = $7, last_ip = $8
+         create_time = $6, last_login = $7, last_ip = COALESCE($8, last_ip)
        WHERE open_id = $1`,
       [openId, access, refresh, access_expiry, refresh_expiry, create_time, last_login, last_ip]
     );
@@ -224,7 +235,7 @@ function createGuestsRepoPg({ pool, schema }) {
        SET failed_attempts = COALESCE(failed_attempts, 0) + 1,
            locked_until = CASE 
              WHEN COALESCE(failed_attempts, 0) + 1 >= $2 
-             THEN now() + ($3 || ' minutes')::interval 
+             THEN now() + make_interval(mins => $3::int) 
              ELSE locked_until 
            END
        WHERE open_id = $1
@@ -249,6 +260,8 @@ function createGuestsRepoPg({ pool, schema }) {
   }
 
   return {
+    findByUid,
+    changeBalance,
     findByDcId,
     findByUsername,
     findByEmail,

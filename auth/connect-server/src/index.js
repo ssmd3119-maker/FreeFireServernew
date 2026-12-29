@@ -14,7 +14,7 @@ async function main() {
   const accounts = createAccountsRepo(handle);
   const app = createApp({ guests, accounts });
 
-  const server = app.listen(config.CONNECT_PORT, () => {
+  const server = app.listen(config.CONNECT_PORT, config.HTTP_BIND_HOST, () => {
     logger.info({ service: SERVICE, port: config.CONNECT_PORT }, 'listening');
   });
 

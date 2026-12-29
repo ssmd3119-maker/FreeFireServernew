@@ -38,7 +38,7 @@ type Vec3 struct {
 	Z float64 `json:"z"`
 }
 
-// Distance returns the Euclidean distance between two 3D vectors.
+// Distance returns the SQUARED distance; take math.Sqrt for metres.
 func (v Vec3) Distance(o Vec3) float64 {
 	dx := v.X - o.X
 	dy := v.Y - o.Y

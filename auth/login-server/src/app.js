@@ -202,7 +202,7 @@ function createApp({ guests, accounts, pairings, keys, sessions, otpCodes, redee
   // Frontend API & Static Pages
   registerApiRoutes(app, { guests, accounts, keys, pairings, sessions, otpCodes, redeem });
   registerShopRoutes(app, { shop, guests, accounts, sessions });
-  registerFrontendRoutes(app);
+  registerFrontendRoutes(app, { guests });
 
   // 404 fallback (clean and sanitized).
   app.use((req, res) => {

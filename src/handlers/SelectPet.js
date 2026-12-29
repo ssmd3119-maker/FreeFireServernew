@@ -8,8 +8,6 @@
 
 const { requireAccount } = require('./_shared');
 const { PET_DEFINITIONS } = require('../utils/pets');
-const { getGroupByAccountId, broadcastGroup, toGroupInfo } = require('../tcp/groups');
-const { EGroup } = require('../tcp/protocol');
 
 function handleSelectPet(reqObj, ctx) {
   const account = requireAccount(ctx);
@@ -39,22 +37,6 @@ function handleSelectPet(reqObj, ctx) {
   }
 
   ctx.savePlayer();
-
-  // Sync pet with active squad lobby
-  const aid = Number(account.uid || account.account_id || 0);
-  const group = getGroupByAccountId(aid);
-  if (group) {
-    const member = group.members.find((m) => m.account_id === aid);
-    if (member) {
-      member.pet_info = account.selected_pet ? {
-        id: account.selected_pet.id,
-        name: account.selected_pet.name,
-        level: 7,
-        skin_id: account.selected_pet.skin_id
-      } : null;
-      broadcastGroup(group, EGroup.GROUPINFO, 'GroupInfo', toGroupInfo(group));
-    }
-  }
 
   ctx.logger.info(`[pet] SelectPet uid=${account.uid} pet_id=${petId} is_selected=${isSelected}`);
   return {};

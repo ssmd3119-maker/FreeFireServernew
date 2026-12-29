@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"log"
 	"sync"
 	"time"
@@ -39,7 +42,7 @@ func (mgr *MatchManager) join(s *session) {
 	mgr.mu.Lock()
 	var h MatchHandle
 	for _, cand := range mgr.matches {
-		if cand.canAdmit() { // an existing match with a free slot that hasn't ended
+		if cand.canAdmit(s) { // an existing match with a free slot that hasn't ended
 			h = cand
 			break
 		}
@@ -126,7 +129,11 @@ func (mgr *MatchManager) takeover(s *session) bool {
 	sessionsMu.Lock()
 	delete(sessions, old.remote.String())
 	sessions[s.remote.String()] = old
+	if s.helloKey != "" {
+		helloKeys[s.helloKey] = old
+	}
 	sessionsMu.Unlock()
+	old.clientOrder.Store(s.clientOrder.Load())
 	mgr.mu.Unlock()
 
 	// Stamp lastSeen immediately (atomic — safe from any goroutine): the scene-load silence already
@@ -139,6 +146,60 @@ func (mgr *MatchManager) takeover(s *session) bool {
 	// Adopt the new connection's transport + re-run the join handshake on the match loop (the sole
 	// owner of the roster), serialized with the PRI/GRI stream.
 	old.enqueue(func() { m.reconnectTakeover(old, s) })
+	return true
+}
+
+// helloKeys finds the session a reconnecting client (cmd 5) belongs to. Guarded by sessionsMu.
+var helloKeys = map[string]*session{}
+
+// nameConnection returns the session key for the hello answer; the client repeats it in cmd 5.
+func (s *session) nameConnection() string {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	if s.helloKey == "" {
+		b := make([]byte, 8)
+		rand.Read(b)
+		s.helloKey = hex.EncodeToString(b)
+		helloKeys[s.helloKey] = s
+	}
+	return s.helloKey
+}
+
+// reconnectKey reads the session key from a cmd 5 payload: length (i32) and text.
+func reconnectKey(payload []byte) string {
+	if len(payload) < 4 {
+		return ""
+	}
+	n := binary.LittleEndian.Uint32(payload)
+	if n > uint32(len(payload)-4) {
+		return ""
+	}
+	return string(payload[4 : 4+n])
+}
+
+// resume puts a client that lost its network back into its running match: the phone comes from a new
+// address with the session key of its old connection and goes on where it stopped.
+func (mgr *MatchManager) resume(s *session, payload []byte) bool {
+	key := reconnectKey(payload)
+	if key == "" {
+		return false
+	}
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	old := helloKeys[key]
+	if old == nil || old == s || old.match == nil || old.match.ended || old.match.sessionByAccount(old.player.AccountID) != old {
+		return false
+	}
+	delete(sessions, old.remote.String())
+	sessions[s.remote.String()] = old
+	s.out.stop()
+	old.lastSeen.Store(time.Now().UnixNano())
+	log.Printf("[mm-udp] reconnect: acc=%d ent=%#x goes on from %v", old.player.AccountID, old.entityID, s.remote)
+	old.out.resumeAt(&resumeTo{conn: s.conn, addr: s.remote, key: key, required: uint16(old.clientOrder.Load())})
+	conn, remote := s.conn, s.remote
+	old.enqueue(func() { old.conn, old.remote = conn, remote })
 	return true
 }
 

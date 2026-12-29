@@ -59,7 +59,29 @@ type PlayerInfo struct {
 	// force-teleport is needed and there is no drift-back. Zero = world origin.
 	SpawnPos  Vec3
 	SpawnFace Vec3
+
+	// PhysState / Pose are the movement state the pawn is created in. PhysState is what decides
+	// whether the client seats the player in the airplane: Phys* constants below. Zero = standing.
+	PhysState byte
+	Pose      byte
 }
+
+// Client physics states (enum DFKKGHCFGNM) and poses (enum FBCAHNCLMDC). The same two bytes are
+// used in cmd 101, 144, 145, 1001 and 1012.
+const (
+	PhysWalking     byte = 0
+	PhysFalling     byte = 1
+	PhysParachuting byte = 2
+	PhysOnBoard     byte = 3 // seated in the BR airplane
+	PhysSkyDiving   byte = 4 // free fall, including the surfboard
+	PhysHitFly      byte = 5
+	PhysSwimming    byte = 6
+	PhysGliding     byte = 10
+
+	PoseStanding  byte = 0
+	PoseDashing   byte = 2
+	PoseSkyDiving byte = 5
+)
 
 // hjln writes message::HJLNLDIMIMK (3x int16).
 func (w *Writer) hjln(a, b, c int16) { w.I16(a); w.I16(b); w.I16(c) }
@@ -75,8 +97,8 @@ func (w *Writer) ogjkhjafnhb(pi PlayerInfo) {
 	w.vec3i(r1000(pi.SpawnPos.X), r1000(pi.SpawnPos.Y), r1000(pi.SpawnPos.Z)) // CCIKDFGDBAM : DEACEIFBHJK (3x i32)
 	w.hjln(r100(pi.SpawnFace.X), r100(pi.SpawnFace.Y), r100(pi.SpawnFace.Z))  // CCDDHEBKMGD : HJLNLDIMIMK (3x i16)
 	w.Bool(false)                                                             // CBAAEJPGJHB
-	w.U8(0)                                                                   // GHGCGGOLKIP
-	w.U8(0)                                                                   // KIFHHPBIOHK
+	w.U8(pi.PhysState)                                                        // GHGCGGOLKIP : physics state (3 = in the airplane)
+	w.U8(pi.Pose)                                                             // KIFHHPBIOHK : pose
 	w.I16(0)                                                                  // BPGLMCIMGJG  : List<JOLBCNEHKLJ> (count=0)
 	w.U8(pi.TeamIdx)                                                          // CPDNBJNLAIM
 	w.U32(0)                                                                  // PJBNKKBLEBB

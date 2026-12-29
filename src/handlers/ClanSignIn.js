@@ -52,7 +52,14 @@ function normalizeState(account) {
   s.claimed = [...new Set(s.claimed.map(Number).filter(
     d => Number.isInteger(d) && d >= 0 && d <= 6
   ))].sort((a, b) => a - b);
+  // The calendar starts again every week.
+  const week = weekStart(nowSecs());
+  if (s.claimed.length && weekStart(s.last_claim_at) !== week) s.claimed = [];
   return s;
+}
+
+function weekStart(sec) {
+  return utcDay(sec) - weekDay(sec) * DAY;
 }
 
 async function memberJoinAt(account) {

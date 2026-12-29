@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const config = require("../../config/default");
+const { getTunnels, normalizeUrl } = require("../../config/tunnels");
 const { getLocalIp } = require("../utils/address");
 
 // ver.php redirects the client to the LOGIN server (port 3001) next, so
@@ -32,13 +33,13 @@ function loginServerUrl(req, localIp) {
     const url = process.env.LOGIN_SERVER_URL;
     return url.endsWith("/") ? url : url + "/";
   }
-  if (loginDomain) {
-    const base = loginDomain.includes("://")
-      ? loginDomain
-      : "https://" + loginDomain;
-    return base.endsWith("/") ? base : base + "/";
+  const tunnels = getTunnels();
+  const dynamicLogin = process.env.LOGIN_DOMAIN || tunnels.login || loginDomain;
+  if (dynamicLogin) {
+    return normalizeUrl(dynamicLogin, true);
   }
-  if (PUBLIC_IP) return "http://" + PUBLIC_IP + ":" + loginPort + "/";
+  const publicIp = process.env.PUBLIC_IP || process.env.TCP_PUBLIC_HOST || tunnels.public_ip || "";
+  if (publicIp) return "http://" + publicIp + ":" + loginPort + "/";
   // Try to extract public IP from X-Forwarded-For or request host
   const forwardedFor = req.headers && req.headers["x-forwarded-for"];
   if (forwardedFor) {
@@ -109,7 +110,9 @@ router.all(
       req.connection.remoteAddress ||
       "";
     const requestIp = rawIp.replace(/^.*:/, "").split(",")[0].trim();
-    const localIp = loginDomain ? "" : await getLocalIp();
+    const tunnels = getTunnels();
+    const cdnBase = tunnels.cdn ? normalizeUrl(tunnels.cdn, false) : "";
+    const localIp = (process.env.LOGIN_DOMAIN || tunnels.login || loginDomain) ? "" : await getLocalIp();
 
     const isMaintenance =
       process.env.MAINTENANCE_MODE === "true" ||
@@ -140,14 +143,10 @@ router.all(
       process.env.GAME_VERSION || defaultVersion || req.query.version || req.query.v || "1.70.4";
 
 
-    const baseDomain = (process.env.BASE_DOMAIN || (config.domains && config.domains.base) || "zyron.site").trim();
-    const cdnHost = (process.env.CDN_DOMAIN || (config.domains && config.domains.cdn) || `cdn.${baseDomain}`).trim();
-    const cdnBase = (process.env.PUBLIC_CDN_URL || `https://${cdnHost}`).replace(/\/+$/, "");
-
     const data = {
       abhotupdate_cdn_url:
         process.env.ABHOTUPDATE_CDN_URL ||
-        "https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/",
+        (cdnBase ? cdnBase + "/live/ABHotUpdates/" : "https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/"),
       abhotupdate_check:
         process.env.ABHOTUPDATE_CHECK || "cache_res;assetindexer;SH-Gpp",
       appstore_url:
@@ -156,23 +155,23 @@ router.all(
       backup_appstore_url: process.env.BACKUP_APPSTORE_URL || "",
       backup_cdn_url:
         process.env.BACKUP_CDN_URL ||
-        `${cdnBase}/live/ABHotUpdates/`,
+        (cdnBase ? cdnBase + "/live/ABHotUpdates/" : "https://cdn.zyron.site/live/ABHotUpdates/"),
       billboard_bg_url:
         process.env.BILLBOARD_BG_URL ||
-        `${cdnBase}/common/OB23/version/Patch_Bg.png`,
+        (cdnBase ? cdnBase + "/common/OB23/version/Patch_Bg.png" : "https://cdn.zyron.site/common/OB23/version/Patch_Bg.png"),
       billboard_cdn_url:
         process.env.BILLBOARD_CDN_URL || DEFAULT_BILLBOARD_CDN_URL,
       billboard_msg: billboardMsg,
       cdn_url:
         process.env.CDN_URL ||
-        `${cdnBase}/live/ABHotUpdates/`,
+        (cdnBase ? cdnBase + "/live/ABHotUpdates/" : "https://cdn.zyron.site/live/ABHotUpdates/"),
       client_ip: requestIp,
       code: 0,
       core_ip_list: [
-        process.env.PUBLIC_IP || "5.175.223.58",
+        process.env.PUBLIC_IP || tunnels.public_ip || "5.175.223.58",
         "0.0.0.0",
       ],
-      core_url: process.env.CORE_URL || process.env.TCP_PUBLIC_HOST || (config.domains && config.domains.tcp) || `connectnow.${baseDomain}`,
+      core_url: process.env.CORE_URL || process.env.TCP_PUBLIC_HOST || tunnels.tcp || tunnels.public_ip || "connectnow.zyron.site",
       country_code: process.env.COUNTRY_CODE || process.env.SERVER_REGION || "ME",
       force_refresh_restype:
         process.env.FORCE_REFRESH_RESTYPE || "optionalavatarres",

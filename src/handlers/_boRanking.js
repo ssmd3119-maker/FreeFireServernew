@@ -13,26 +13,21 @@
  *   game_mode = 15
  *   match_mode = 6
  *
- * Rank ladder requested by the server owner:
- *   21 ranks: 5 .. 25
- *   start at rank 5 / 0 stars
- *   every BO-RATING victory = +1 star
- *   5 stars => promote one rank and reset stars to 0
- *   rank 25 is the cap
+ * Ladder (see utils/csrank.js): the client's own ranks 1..19, start at rank 5 with 0 stars, +1 star
+ * per victory, a defeat never removes a star, Heroic (19) has no star limit.
  *
  * Ordinary CS (match_mode=1), BR, Training and other modes never touch this state.
  */
 
-const { normalizeBORank, normalizeBOStars, boRankingPoints, BO_RANK_MIN, BO_RANK_MAX, BO_STARS_PER_RANK } = require('../utils/csrank');
+const {
+  CS_SEASON_ID: SEASON_ID, BO_RANK_MIN: MIN_RANK, BO_START_RANK: START_RANK, BO_RANK_MAX: MAX_RANK,
+  CS_TIER_NAMES, normalizeBORank, normalizeBOStars, boRankingPoints, advanceBORank,
+  csLowerBound, getStarsToRankUp
+} = require('../utils/csrank');
 
-const SEASON_ID = 1;
 const SEASON_START = Math.floor(new Date('2026-09-12T00:00:00Z').getTime() / 1000);
 const SEASON_END = Math.floor(new Date('2027-05-20T23:59:59Z').getTime() / 1000);
-
-const MIN_RANK = BO_RANK_MIN;
-const MAX_RANK = BO_RANK_MAX;
-const RANK_COUNT = MAX_RANK - MIN_RANK + 1;
-const STARS_PER_RANK = BO_STARS_PER_RANK;
+const RANK_UP_GEMS = 15000; // shown in the rank rewards and paid by the settlement on promotion
 
 function n(v, fallback = 0) {
   const x = Number(v);
@@ -42,10 +37,10 @@ function n(v, fallback = 0) {
 function defaultState() {
   return {
     season_id: SEASON_ID,
-    ranking_points: 0,
-    rank: MIN_RANK,
+    ranking_points: boRankingPoints(START_RANK, 0),
+    rank: START_RANK,
     star: 0,
-    max_rank: MIN_RANK,
+    max_rank: START_RANK,
     peak_rank_pos: 0,
     games_played: 0,
     wins: 0,
@@ -55,8 +50,16 @@ function defaultState() {
     hang_ups: 0,
     is_hang_up_ban: false,
     star_protect_points: 0,
-    bo_ranking_bot_points: 0
+    cs_ranking_bot_points: 0
   };
+}
+
+// Copies used by profile, friends, lobby and clan code.
+function mirror(account, s) {
+  account.bo_rank = account.cs_rank = s.rank;
+  account.bo_star = account.cs_star = s.star;
+  account.bo_ranking_points = account.cs_ranking_points = s.ranking_points;
+  account.cs_max_rank = s.max_rank;
 }
 
 function normalize(account) {
@@ -70,8 +73,8 @@ function normalize(account) {
   // only when the explicit BO state is absent, never from BR account.rank.
   const legacy = account.cs_ranking && typeof account.cs_ranking === 'object' ? account.cs_ranking : {};
   const hasBO = account.bo_ranking && typeof account.bo_ranking === 'object';
-  let rank = normalizeBORank(raw.rank ?? (hasBO ? account.bo_rank : legacy.rank) ?? account.bo_rank ?? MIN_RANK);
-  let star = normalizeBOStars(raw.star ?? (hasBO ? account.bo_star : legacy.star) ?? account.bo_star ?? 0);
+  let rank = normalizeBORank(raw.rank ?? (hasBO ? account.bo_rank : legacy.rank) ?? account.bo_rank ?? START_RANK);
+  let star = normalizeBOStars(raw.star ?? (hasBO ? account.bo_star : legacy.star) ?? account.bo_star ?? 0, rank);
 
   const state = {
     ...defaultState(),
@@ -79,7 +82,7 @@ function normalize(account) {
     season_id: SEASON_ID,
     rank,
     star,
-    max_rank: Math.min(MAX_RANK, Math.max(MIN_RANK, n(raw.max_rank, rank))),
+    max_rank: Math.min(MAX_RANK, Math.max(rank, n(raw.max_rank, rank))),
     ranking_points: boRankingPoints(rank, star),
     games_played: n(raw.games_played),
     wins: n(raw.wins),
@@ -89,15 +92,13 @@ function normalize(account) {
     hang_ups: n(raw.hang_ups),
     peak_rank_pos: n(raw.peak_rank_pos),
     star_protect_points: n(raw.star_protect_points),
-    bo_ranking_bot_points: n(raw.bo_ranking_bot_points),
+    cs_ranking_bot_points: n(raw.cs_ranking_bot_points),
     is_hang_up_ban: !!raw.is_hang_up_ban
   };
 
   account.bo_ranking = state;
   // Compatibility mirrors used by existing account/profile code.
-  account.bo_rank = state.rank;
-  account.bo_star = state.star;
-  account.bo_ranking_points = state.ranking_points;
+  mirror(account, state);
   return state;
 }
 
@@ -114,34 +115,18 @@ function applyResult(account, result) {
   const s = normalize(account);
   const win = !!result.win;
 
+  const next = advanceBORank(s.rank, s.star, win);
   s.games_played += 1;
-  if (win) {
-    s.wins += 1;
-
-    // Exactly one star per BO-RATING victory.
-    if (s.rank < MAX_RANK) {
-      s.star += 1;
-      if (s.star >= STARS_PER_RANK) {
-        s.star = 0;
-        s.rank = Math.min(MAX_RANK, s.rank + 1);
-      }
-    } else {
-      // At the final rank victories do not overflow the visible star counter.
-      s.star = Math.min(STARS_PER_RANK - 1, s.star + 1);
-    }
-  }
-
+  if (win) s.wins += 1;
   s.kills += n(result.kills);
   s.deaths += n(result.deaths);
   s.damage += n(result.damage);
-  s.ranking_points = boRankingPoints(s.rank, s.star);
-  s.max_rank = Math.max(n(s.max_rank, MIN_RANK), s.rank);
-
+  s.rank = next.rank;
+  s.star = next.star;
+  s.ranking_points = next.ranking_points;
+  s.max_rank = Math.max(n(s.max_rank, next.rank), next.rank);
   account.bo_ranking = s;
-  account.bo_rank = s.rank;
-  account.bo_star = s.star;
-  account.bo_ranking_points = s.ranking_points;
-
+  mirror(account, s);
   return s;
 }
 
@@ -160,7 +145,7 @@ function playerInfo(account) {
     star_protect_points: s.star_protect_points,
     games_played: s.games_played,
     peak_rank_pos: s.peak_rank_pos,
-    bo_ranking_bot_points: s.bo_ranking_bot_points
+    cs_ranking_bot_points: s.cs_ranking_bot_points
   };
 }
 
@@ -169,8 +154,8 @@ function seasonInfo() {
     id: SEASON_ID,
     open_time: SEASON_START,
     end_time: SEASON_END,
-    season_name: 'CS RANKED 2027',
-    starting_ranking_point: 0,
+    season_name: `S${SEASON_ID}`,
+    starting_ranking_point: boRankingPoints(START_RANK, 0),
     map_id: '1',
     season_award_id: 0,
     season_award_rank: MAX_RANK,
@@ -185,14 +170,14 @@ function seasonInfo() {
 function rankDescriptions() {
   const out = [];
   for (let rank = MIN_RANK; rank <= MAX_RANK; rank += 1) {
-    const lower = (rank - MIN_RANK) * STARS_PER_RANK;
+    const stars = getStarsToRankUp(rank);
     out.push({
       rank,
-      rank_desc: `CS RANKED ${rank}`,
-      rank_name: `Rank ${rank}`,
-      rank_up_star: STARS_PER_RANK,
-      lower_bound: lower,
-      upper_bound: lower + STARS_PER_RANK - 1,
+      rank_desc: CS_TIER_NAMES[rank],
+      rank_name: CS_TIER_NAMES[rank],
+      rank_up_star: stars,
+      lower_bound: csLowerBound(rank),
+      upper_bound: csLowerBound(rank) + stars - 1,
       is_streak_bonus: false,
       is_rank_protect: false,
       achieve_protection_score: 0,
@@ -204,32 +189,27 @@ function rankDescriptions() {
 
 function rankAwards() {
   const out = [];
-  for (let rank = MIN_RANK; rank <= MAX_RANK; rank += 1) {
-    // CSRankAwardsDesc -> repeated AwardDesc. AwardType_GEMS is enum value 3.
-    const gemAward = {
-      award_type: 3,
-      award_id: 0,
-      award_num: 15000,
-      award_max_num: 15000,
-      award_expire_time: 0
-    };
+  for (let rank = START_RANK + 1; rank <= MAX_RANK; rank += 1) {
     out.push({
       rank,
-      level_awards: [{ ...gemAward }],
-      season_awards: [],
-      rank_master_level: rank
+      // AwardType_GEMS is enum value 3.
+      level_awards: [{ award_type: 3, award_id: 0, award_num: RANK_UP_GEMS, award_max_num: RANK_UP_GEMS, award_expire_time: 0 }],
+      season_awards: []
     });
   }
   return out;
 }
 
+// Heroic emblem levels, by total stars (ranking_points). Same steps as getMasterLevel.
 function masterLevels() {
-  return [{
-    rank_master_level: 1,
-    lower_bound: (MIN_RANK - MIN_RANK) * STARS_PER_RANK,
-    upper_bound: (MAX_RANK - MIN_RANK + 1) * STARS_PER_RANK - 1,
+  const heroic = csLowerBound(MAX_RANK);
+  const steps = [0, 6, 21, 51, 101, 201, 100000];
+  return steps.slice(0, -1).map((from, i) => ({
+    rank_master_level: i + 1,
+    lower_bound: heroic + from,
+    upper_bound: heroic + steps[i + 1] - 1,
     season_id: SEASON_ID
-  }];
+  }));
 }
 
 module.exports = {
@@ -238,8 +218,7 @@ module.exports = {
   SEASON_END,
   MIN_RANK,
   MAX_RANK,
-  RANK_COUNT,
-  STARS_PER_RANK,
+  RANK_UP_GEMS,
   isBORating,
   normalize,
   applyResult,

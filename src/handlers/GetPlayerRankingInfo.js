@@ -9,32 +9,20 @@
 'use strict';
 
 const { requireAccount } = require('./_shared');
+const { playerInfo } = require('./_brRanking');
 
-function handleGetPlayerRankingInfo(reqObj, ctx) {
+// last_season_info is omitted on purpose: with a prior season the 1.70 client opens the "past season"
+// dialog, whose particle animation crashes the game.
+async function handleGetPlayerRankingInfo(reqObj, ctx) {
   const account = requireAccount(ctx);
   if (!account) return {};
-  const rank = account.rank || 1;
-  const points = account.ranking_points || 0;
-  ctx.logger.info(`[ported_1] GetPlayerRankingInfo uid=${account.uid} rank=${rank} points=${points}`);
-  return {
-    account_id: account.uid,
-    season_id: 1,
-    rank,
-    max_rank: rank,
-    ranking_points: points,
-    show_rank: true,
-    match_token_num: account.match_token_num || 0,
-    ranking_bot_points: 0,
-    peak_rank_pos: 0,
-    // 1.94.1 additions (CSPlayerRankingInfoRes 11-13)
-    reset_reward: false,
-    season_reset_rank: 0,
-    games_played: 0
-    // NOTE: last_season_info intentionally OMITTED. Advertising a prior season
-    // (season 6 here) makes the 1.70 client pop the "past season ranking" dialog,
-    // whose tier/particle animation then spawns particles unbounded and crashes
-    // the game. Fresh accounts have no completed prior season, so we report none.
-  };
+  const target = Number((reqObj && reqObj.account_id) || account.uid);
+  const source = target === Number(account.uid)
+    ? account : await require('../db/repo').getRepo().getById(target);
+  if (!source) return {};
+  const info = playerInfo(source);
+  ctx.logger.info(`[BRRank] GetPlayerRankingInfo uid=${target} rank=${info.rank} points=${info.ranking_points}`);
+  return info;
 }
 
 module.exports = {

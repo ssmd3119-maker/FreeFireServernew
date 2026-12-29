@@ -609,7 +609,7 @@ module.exports = {
           "male_model_id": 102200019,
           "female_model_id": 101100018,
           "start_timestamp": 1526572800,
-          "end_timestamp": 1782662399
+          "end_timestamp": 1861919999
         }
       ]
     },
@@ -703,7 +703,7 @@ module.exports = {
           "web_link": "",
           "web_link_cdn": "",
           "start_timestamp": 1790902800,
-          "end_timestamp": 1793581199,
+          "end_timestamp": 1861919999,
           "language": "default",
           "mab_switch": false,
           "sort_id": 1,
@@ -734,7 +734,7 @@ module.exports = {
           "type": 1,
           "res_conf1": "913046004",
           "start_time": 1729170000,
-          "end_time": 1733317199
+          "end_time": 1861919999
         }
       ]
     },

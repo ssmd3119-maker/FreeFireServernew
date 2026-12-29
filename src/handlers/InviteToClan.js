@@ -1,6 +1,7 @@
 'use strict';
 const { requireAccount } = require('./_shared');
 const { getRepo } = require('../db/repo');
+const { playerChanged } = require('../bus/instance');
 
 async function handler(req, ctx) {
   const account = requireAccount(ctx);
@@ -19,6 +20,7 @@ async function handler(req, ctx) {
     if (!target.clan_invites.some(x => Number(x.clan_id) === clanId)) {
       target.clan_invites.push({ clan_id: clanId, clan_name: String(clan.name || ''), inviter_id: Number(account.uid), created_at: Date.now() });
       await repo.save(target);
+      playerChanged(inviteeId);
     }
   } catch (e) { ctx.logger.warn(`[InviteToClan] ${e.message}`); ctx.ret = 5; }
   return {};

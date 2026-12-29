@@ -42,6 +42,11 @@ function createKeysRepoPg({ pool, schema }) {
     return mapKey(rows[0]);
   }
 
+  // Undo consume() when the registration that used the key failed.
+  async function release(key) {
+    await pool.query(`UPDATE ${T} SET status = 'unused', used_by_open_id = NULL, used_at = NULL WHERE key = $1`, [key]);
+  }
+
   async function insertKey(doc) {
     const d = { status: 'unused', used_by_open_id: null, used_at: null, ...doc };
     await pool.query(
@@ -64,7 +69,7 @@ function createKeysRepoPg({ pool, schema }) {
     await pool.query(`DELETE FROM ${T} WHERE key = $1`, [key]);
   }
 
-  return { findByKey, consume, insertKey, listAll, deleteKey };
+  return { findByKey, consume, release, insertKey, listAll, deleteKey };
 }
 
 module.exports = { createKeysRepoPg, mapKey };

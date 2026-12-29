@@ -85,8 +85,13 @@ function logout(req, { openId, uid } = {}) {
   return append('logout', req, { openId, uid });
 }
 
+async function query(opts) {
+  return _repo && _repo.query ? _repo.query(opts) : [];
+}
+
 module.exports = {
   init,
+  query,
   append,
   login,
   loginFailed,

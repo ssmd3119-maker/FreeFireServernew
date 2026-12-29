@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Shop | KYZE</title>
+  <meta name="theme-color" content="#06080a">
+  <link rel="icon" type="image/png" href="/assets/branding/logo.png">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/kyze-ui.css">
+  <link rel="stylesheet" href="/static/portal.css">
+</head>
+<body>
+<div class="lg-ambient-canvas" aria-hidden="true"></div>
+<header class="p-top"><a class="p-brand" href="/"><img src="/assets/branding/logo.png" alt=""><span><b>KYZE</b> SERVER</span></a><a class="lg-btn lg-btn-secondary sm" href="/reward">Redeem code</a></header>
+<main class="p-main">
+  <h1>Diamond shop</h1><p class="muted">Pick a pack and enter your player ID. An administrator confirms each order.</p>
+  <div class="note" id="test" hidden></div>
+  <div class="grid" id="pkgs" style="margin-top:20px"></div>
+  <form class="card" id="form"><h2>Your player</h2>
+    <label class="field"><span>Player ID (UID)</span><input class="f" id="pid" inputmode="numeric" autocomplete="off" required></label>
+    <button class="lg-btn lg-btn-primary lg-btn-block" id="go" disabled data-i="cart">Place order</button>
+    <div class="note" id="msg" role="status" hidden></div></form><p class="foot muted small">Independent community project. Not affiliated with Garena or Free Fire.</p></main>
+<script src="/static/portal.js"></script>
+<script>
+var pick=null,waiting=null;
+// A waiting order updates by itself when the administrator decides.
+live(async function(){if(!waiting)return;var id=waiting,d=await api('GET','/api/shop/orders/'+encodeURIComponent(id));if(!d._ok||id!==waiting||d.order.status==='PENDING')return;waiting=null;
+  note($('msg'),d.order.status==='COMPLETED'?'ok':'err',d.order.status==='COMPLETED'?'Order '+id+' is confirmed. Your diamonds were added.':'Order '+id+' was '+d.order.status.toLowerCase()+'.')},4000);
+(async function(){
+  var c=await api('GET','/api/public-config'); if(c.shopTestMode)note($('test'),'','Test mode: orders complete without payment.');
+  var d=await api('GET','/api/shop/packages');
+  if(!d._ok)return note($('msg'),'err','The shop could not load. Refresh to try again.');
+  $('pkgs').innerHTML=d.packages.map(function(p){return '<button type="button" class="pkg" aria-pressed="false" data-id="'+esc(p.id)+'"><b>'+icon('gem')+esc(p.amount.toLocaleString())+'</b><span class="muted small">'+(p.bonus?'+'+esc(p.bonus)+' bonus':'No bonus')+'</span><br><strong>'+esc(p.price.toFixed(2))+' '+esc(p.currency)+'</strong></button>'}).join('');
+})();
+$('pkgs').onclick=function(e){var b=e.target.closest('.pkg');if(!b)return;pick=b.dataset.id;document.querySelectorAll('.pkg').forEach(function(x){x.setAttribute('aria-pressed',x===b)});$('go').disabled=false};
+$('form').onsubmit=async function(e){e.preventDefault();$('go').disabled=true;note($('msg'));
+  try{var id=$('pid').value.trim(),l=await api('POST','/api/shop/player/lookup',{playerId:id});
+    if(!l._ok)return note($('msg'),'err',l.message);
+    if(!confirm('Order for player "'+l.player.nickname+'"?'))return;
+    var o=await api('POST','/api/shop/orders',{playerId:id,packageId:pick,paymentMethod:'manual'});
+    if(!o._ok)return note($('msg'),'err',o.message);
+    var r=await api('POST','/api/shop/orders/'+o.order.id+'/process',{});
+    note($('msg'),r.success||r.pending?'ok':'err','Order '+o.order.id+'. '+r.message);
+    waiting=r.pending?o.order.id:null;
+  }catch(x){note($('msg'),'err','Network error. Please try again.')}finally{$('go').disabled=false}};
+</script>
+</body>
+</html>

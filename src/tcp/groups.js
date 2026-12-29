@@ -10,6 +10,8 @@
 
 const logger = require('../logger');
 const { EProtocol, EGroup, EGroupErr } = require('./protocol');
+const { state: brState } = require('../handlers/_brRanking');
+const { normalize: csState } = require('../handlers/_boRanking');
 
 // GroupMemberInfo.role (field 14).
 // MemberType enum from COW.proto:5665 / proto.proto:8036 / client IL2CPP:
@@ -117,6 +119,8 @@ function buildGroupMemberInfo(account, role = ROLE_MEMBER, ready = false) {
     : (Array.isArray(sel.shows) ? sel.shows.slice() : []);
 
   const isCaptain = Number(role) === ROLE_CAPTAIN;
+  const br = brState(account);
+  const cs = csState({ ...account });
 
   return {
     account_id: uid,
@@ -128,8 +132,8 @@ function buildGroupMemberInfo(account, role = ROLE_MEMBER, ready = false) {
     skin_color: skinColor,
     clothes,
     ready: isCaptain ? false : !!ready,
-    rank: Number((account && account.rank) || 21),
-    ranking_points: Number((account && account.ranking_points) || 3200),
+    rank: br.rank,
+    ranking_points: br.ranking_points,
     banner_id: bannerId,
     head_pic: headPic,
     role: isCaptain ? ROLE_CAPTAIN : ROLE_MEMBER,
@@ -137,16 +141,16 @@ function buildGroupMemberInfo(account, role = ROLE_MEMBER, ready = false) {
     pet_info: petInfo,
     pve_weapon_id: 0,
     available_maps: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 18, 19],
-    cs_rank: Number((account && account.cs_rank) || 21),
-    cs_ranking_points: Number((account && account.cs_ranking_points) || 3200),
+    cs_rank: cs.rank,
+    cs_ranking_points: cs.ranking_points,
     pin_id: Number((account && (account.pin_id || sel.pin_id)) || 0),
     is_cs_ranking_ban: false,
     intimacy_relations: [],
     using_version: 0,
     is_emulator: false,
     game_bag_show: 0,
-    peak_rank_pos: 1,
-    cs_peak_rank_pos: 1,
+    peak_rank_pos: 0,
+    cs_peak_rank_pos: 0,
     periodic_rank: 0,
     periodic_ranking_points: 0
   };
@@ -327,9 +331,10 @@ function create(account, reqObj = {}, gateway) {
 
   groupsMap.set(groupId, group);
   playerGroupMap.set(uid, groupId);
+  generateGroupCode(group);
 
   const info = toGroupInfo(group);
-  logger.info(`[group] CREATE id=${groupId} uid=${uid} (Captain role=${ROLE_CAPTAIN}) mode=${group.group_mode} game_mode=${group.game_mode}`);
+  logger.info(`[group] CREATE id=${groupId} uid=${uid} (Captain role=${ROLE_CAPTAIN}) mode=${group.group_mode} game_mode=${group.game_mode} code=${group.group_code}`);
   return info;
 }
 
@@ -453,7 +458,7 @@ function invite(account, inviteeId, gateway, reqObj = {}) {
         nickname: String(account.nickname || 'Player'),
         head_pic: Number(sel.head_pic || account.head_pic || 902000074),
         banner_id: Number(sel.banner_id || account.banner_id || 901000029),
-        rank: Number(account.rank || 1),
+        rank: brState(account).rank,
         pin_id: Number(sel.pin_id || account.pin_id || 0),
         role: 0
       };

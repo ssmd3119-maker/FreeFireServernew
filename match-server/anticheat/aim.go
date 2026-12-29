@@ -63,6 +63,9 @@ func (d *AimDetector) CheckAimSnap(state *AimState, currentAim Vec3, currentTime
 
 	// Calculate angle between last.AimDir and currentAim
 	dot := last.AimDir.X*currentAim.X + last.AimDir.Y*currentAim.Y + last.AimDir.Z*currentAim.Z
+	if l := math.Sqrt(last.AimDir.Distance(Vec3{}) * currentAim.Distance(Vec3{})); l > 0 {
+		dot /= l
+	}
 	// Clamp dot to [-1, 1]
 	if dot > 1.0 {
 		dot = 1.0

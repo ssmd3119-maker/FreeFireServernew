@@ -5,7 +5,7 @@
  * Called when the team captain cancels matchmaking for the entire group.
  */
 
-const { EProtocol, EGroup } = require('../protocol');
+const { EProtocol, EGroup, EGroupErr } = require('../protocol');
 const groups = require('../groups');
 const matchmaker = require('../matchmaker');
 

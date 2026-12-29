@@ -10,7 +10,7 @@
 
 'use strict';
 
-const { requireAccount, nowSecs, accountToPresence } = require('./_shared');
+const { requireAccount, nowSecs, accountToPresence, publicExternalId } = require('./_shared');
 const { getRepo } = require('../db/repo');
 const { getBus } = require('../bus/instance');
 const { lookup } = require('../protocol/protos');
@@ -22,6 +22,10 @@ async function handleConfirmFriendRequest(reqObj, ctx) {
 
   const adderId = Number(reqObj.adder || 0);
   if (!adderId || adderId === Number(account.uid)) return {};
+
+  // Only a player who really sent a request can be confirmed.
+  const pending = await getRepo().getRequestIds(account.uid);
+  if (!pending.map(Number).includes(adderId)) return {};
 
   // Establish the mutual friendship and clear the pending request, atomically (relational).
   await getRepo().addFriendship(account.uid, adderId);
@@ -59,7 +63,7 @@ async function handleConfirmFriendRequest(reqObj, ctx) {
     account_id: friend.uid,
     account_type: friend.account_type || 0,
     nickname: friend.nickname || '',
-    external_id: friend.open_id || '',
+    external_id: publicExternalId(friend),
     region: friend.region || '',
     portrait: String(si.head_pic || 0),
     level: friend.level || 1,

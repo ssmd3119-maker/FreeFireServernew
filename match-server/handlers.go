@@ -16,6 +16,13 @@ import (
 // done by dispatch; route runs either inline (pre-match) or on run()'s goroutine (via the mailbox).
 // Each case is a thin delegate — the actual work lives in the handleXxx methods below.
 func (s *session) route(p *packet.Packet) {
+	if s.match == nil {
+		switch p.Cmd {
+		case packet.CmdHello, packet.CmdReconnect, packet.CmdPing, packet.CmdJoinMatchPrepare, packet.CmdJoinMatchPost:
+		default:
+			return // still playing a match this connection does not belong to
+		}
+	}
 	switch p.Cmd {
 	case packet.CmdHello, packet.CmdReconnect: // 1 / 5
 		s.handleHello(p)
@@ -86,6 +93,8 @@ func (s *session) route(p *packet.Packet) {
 		s.handleGetOnStrop(p)
 	case packet.CmdGetOffStrop: // 199 — dismount zipline
 		s.handleGetOffStrop(p)
+	case packet.CmdFaithJump: // 374 — Leap of Faith
+		s.handleFaithJump(p)
 	case packet.CmdStartClimb: // 193 — climbing / vaulting obstacle
 		s.handleStartClimb(p)
 	case packet.CmdParachuteState: // 194 — parachute state
@@ -110,6 +119,9 @@ func (s *session) route(p *packet.Packet) {
 	// 425  RUDP_SEND_MTPINFO            — MTP (matchmaking telemetry?) info packet (C→S)
 	// 445  RUDP_SEND_MTPINFOEXT         — MTP extended info (C→S)
 	case 280, 306, 382, 425, 445, 146, 144:
+		if s.match != nil && s.match.isBR() && s.match.phase == phFight && !s.brLanded {
+			log.Printf("[mm-br] ent=%#x client note cmd=%d %x", s.entityID, p.Cmd, p.Payload)
+		}
 		// no-op: known C→S notifications; no response required
 		// 146 = RUDP_CONFIRM_SERVERFORCE_SYNC_PLAYER_STATE (client confirms teleport/force-sync receipt)
 		// 144 = RUDP_FORCE_SYNC_PLAYER_STATE
@@ -125,21 +137,22 @@ func (s *session) route(p *packet.Packet) {
 // does NOT re-post cmd 440, so the join packets (100/101/130) must NOT be resent —
 // but our CS replication stream died with the old session, so resume it.
 func (s *session) handleHello(p *packet.Packet) {
-	res := packet.BuildHelloRes("libmadoka", 0, 0, false)
+	if p.Cmd == packet.CmdReconnect && s.match == nil && matchManager.resume(s, p.Payload) {
+		return
+	}
+	if key := reconnectKey(p.Payload); p.Cmd == packet.CmdReconnect && s.match != nil && key != "" {
+		// The hello of a resumed client again, or the network came back on the same address.
+		s.out.resumeAt(&resumeTo{conn: s.conn, addr: s.remote, key: key, required: uint16(s.clientOrder.Load())})
+		return
+	}
+	res := packet.BuildHelloRes(s.nameConnection(), 0, 0, false)
 	s.sendHelloRes(res)
 	log.Printf("[mm-udp] HELLO(cmd=%d) %v -> S2C_Hello_Res (%dB)", p.Cmd, s.remote, len(res))
 	if p.Cmd == packet.CmdReconnect && s.match == nil {
-		if s.player.AccountID == 0 {
-			s.player = resolvePlayer("") // fallback player (EntityID=1, RepID 1000) — matches the original join
-			s.initSkillState()
-		}
-		s.joined = true
-		m := newMatch(s)
-		matchManager.register(m)
-		m.setupMatch(s) // arena / roster / round / bot — no re-join packets (client is already in-match)
-		log.Printf("[mm-udp] reconnect mid-match -> solo resume (no re-join) %v", s.remote)
-		s.startCSMatch()
-		s.enqueue(s.resyncWalls) // redraw lost gloo walls on run()'s goroutine (cmd 220)
+		// This match does not exist here any more (the server was restarted). Nobody can say who this
+		// is, so send the client back to the lobby.
+		log.Printf("[mm-udp] reconnect to an unknown match -> lobby %v", s.remote)
+		s.kick()
 	}
 }
 
@@ -156,7 +169,12 @@ func (s *session) handlePing(p *packet.Packet) {
 // client reconnect without unlocking movement. The GRI (cmd 901) is the movement
 // driver; the authoritative spawn is the position in cmd 101 (see choosePlayerSpawn).
 func (s *session) handleJoinMatchPost(p *packet.Packet) {
-	s.player = resolvePlayer(s.prepareToken(p.Payload))
+	player, ok := resolvePlayer(s.prepareToken(p.Payload))
+	if !ok {
+		s.kick()
+		return
+	}
+	s.player = player
 	s.initSkillState()
 	s.joined = true
 
@@ -266,42 +284,15 @@ func (s *session) handleClientPos(p *packet.Packet) {
 	z := int32(binary.LittleEndian.Uint32(p.Payload[12:]))
 	pos := message.Vec3{X: float64(x) / 1000, Y: float64(y) / 1000, Z: float64(z) / 1000}
 	s.playerPos = pos
-	// BR plane/skydive tracking. After cmd 110 BattleStart the client is meant to board the
-	// airplane (positioned by the FlightLine in cmd 100), skydive, parachute, and touch down.
-	// We must NOT accept a "landing" until the pawn has actually been airborne: a pawn that
-	// spawns low (Y≈0) would otherwise trip the Y<30 test on its very first position report and
-	// be marked "landed" before it ever flies — which looks exactly like "dropped straight to
-	// the ground". brWasAirborne gates that, and its log line tells us whether the client ever
-	// got onto the plane at all (if it never goes airborne, the flight STATE, not the flight
-	// PATH, is the missing piece).
-	if s.match != nil && s.match.isBR() && !s.match.brLandDeadline.IsZero() {
-		if pos.Y > 50.0 {
-			if !s.brWasAirborne {
-				log.Printf("[mm-br] ent=%#x airborne — client boarded plane / is skydiving (Y=%.1f)", s.entityID, pos.Y)
-			}
-			s.brWasAirborne = true
-		}
-		if !s.brLanded && s.brWasAirborne && pos.Y >= 0.0 && pos.Y < 30.0 {
-			s.brLanded = true
-			s.highestFallY = pos.Y
-			log.Printf("[mm-br] ent=%#x real landing detected at (%.1f,%.1f,%.1f) — skydive/parachute complete",
-				s.entityID, pos.X, pos.Y, pos.Z)
-		}
-	}
-
-	// Fall damage: active only AFTER initial skydive landing and when not on zipline
-	if s.brLanded && !s.onZipline && s.match != nil && s.match.isBR() {
-		if pos.Y > s.highestFallY {
-			s.highestFallY = pos.Y
-		} else if s.highestFallY-pos.Y > 8.5 {
-			fallDist := s.highestFallY - pos.Y
-			fallDmg := uint16((fallDist - 8.5) * 10.0)
-			if fallDmg > 120 {
-				fallDmg = 120
-			}
-			s.highestFallY = pos.Y
-			s.match.applyDamage(s.entityID, 0, fallDmg, 0)
-			log.Printf("[mm-br] Fall damage: ent=%#x fell %.1fm -> took %d dmg", s.entityID, fallDist, fallDmg)
+	phys, _, _, okState := readMoveState(p.Payload)
+	s.sightWalk(pos, okState && phys == message.PhysWalking && (s.match == nil || !s.match.brInFlight(s)))
+	s.countWalk(pos, okState && phys == message.PhysWalking)
+	if phys, _, velY, ok := readMoveState(p.Payload); ok && s.match != nil && s.match.isBR() && s.match.phase == phFight {
+		if !s.brLanded {
+			s.match.trackBRFlight(s, pos, phys, velY, time.Now())
+		} else {
+			s.match.trackFall(s, pos.Y, phys)
+			s.match.offerLeap(s, pos, phys, velY)
 		}
 	}
 	// Keep the state body for the relay batch. Upstream = id(4) + 36-byte core (pos..aim); the
@@ -322,6 +313,9 @@ func (s *session) handleClientPos(p *packet.Packet) {
 	// the relay seq (moveBase) — large enough to clear the client's per-pawn seq gate.
 	if len(p.Payload) >= 45 && s.moveBase == 0 {
 		s.moveBase = binary.LittleEndian.Uint32(p.Payload[41:45])
+	}
+	if s.match != nil && !s.match.matchStart.IsZero() {
+		s.match.relayMovement(s) // right away: the others see the move without waiting for a server tick
 	}
 
 	// Feed Anti-Cheat Movement, Velocity, and Aim Telemetry
@@ -360,19 +354,17 @@ func (s *session) handleClientPos(p *packet.Packet) {
 	// Format: [COORD_DEBUG] Mode=<name> MapID=<id> GameMode=<id> ent=<hex> pos=(X, Y, Z)
 	if cfg.debugPos {
 		modeName := "UNKNOWN"
-		switch {
-		case s.player.GameMode == 1 || s.player.GameMode == 2:
+		switch gm := s.player.GameMode; {
+		case gm == 1 || gm == 2:
 			modeName = "BATTLE_ROYALE"
-		case s.player.MapID == 7 || s.player.GameMode == 23:
+		case s.player.MapID == 7 || gm == 23:
 			modeName = "TRAINING"
-		case s.player.GameMode == 47:
+		case gm == 47:
 			modeName = "SNOW_TRAINING"
-		case s.player.GameMode == 4:
-			modeName = "CONTRA_SQUAD"
-		case s.player.GameMode == 49:
-			modeName = "LONE_WOLF"
-		case s.player.GameMode == 16:
+		case gm == 15:
 			modeName = "CLASH_SQUAD"
+		case isLoneWolfMode(gm):
+			modeName = "LONE_WOLF"
 		}
 		log.Printf("[COORD_DEBUG] Mode=%s MapID=%d GameMode=%d ent=%#x pos=(%.4f, %.4f, %.4f)",
 			modeName, s.player.MapID, s.player.GameMode, s.entityID,
@@ -607,8 +599,8 @@ func (s *session) giveTrainingWeapon(data byte) {
 	}
 
 	// Update server state
-	s.clientUIDs[wUID] = lootItem{unique: wUID, data: wData, count: 1, runtime: mag}
-	s.weapons[message.SlotPrimary1] = csWeapon{slot: message.SlotPrimary1, data: wData, unique: wUID, ammo: ammoData}
+	s.trackItem(lootItem{unique: wUID, data: wData, count: 1, runtime: mag})
+	s.holdWeapon(csWeapon{slot: message.SlotPrimary1, data: wData, unique: wUID, ammo: ammoData})
 	s.itemOnHand = wUID
 
 	// Rebuild equipment list with new Primary1 slot

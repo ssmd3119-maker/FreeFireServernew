@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"time"
@@ -30,26 +31,9 @@ func (m *Match) publishResult() {
 		return
 	}
 	matchID := m.matchIDString()
-	players := make([]*pb.PlayerResult, 0, len(m.players))
+	players := append([]*pb.PlayerResult(nil), m.brLeft...)
 	for _, p := range m.players {
-		win := p.team == m.winnerTeam
-		kills := int32(m.kills[p.entityID])
-		coins := kills * settleCoinPerKill
-		xp := kills*settleXPPerKill + settleLoseXP
-		if win {
-			coins += settleWinCoins
-			xp = kills*settleXPPerKill + settleWinXP
-		}
-		players = append(players, &pb.PlayerResult{
-			AccountId:  int64(p.player.AccountID),
-			Coins:      coins,
-			Kills:      kills,
-			Deaths:     int32(m.deaths[p.entityID]),
-			Win:        win,
-			Xp:         xp,
-			Damage:     int32(m.damage[p.entityID]),
-			RankPoints: m.brRankPoints(p, win),
-		})
+		players = append(players, m.playerResult(p, p.team == m.winnerTeam, m.brPlacement(p)))
 	}
 	eventBus.Publish("match.result", &pb.MatchResult{MatchId: matchID, Players: players})
 	eventBus.Publish("match.ended", &pb.MatchEnded{
@@ -61,47 +45,125 @@ func (m *Match) publishResult() {
 	log.Printf("[mm-udp] bus: published match.result match=%s players=%d winner=%d", matchID, len(players), m.winnerTeam)
 }
 
-// brRankPoints returns the BR ranked points for one player (0 outside BR). The
-// match server does not know match_mode, so every BR match reports points; the
-// settlement only applies them to ranked Bermuda (game_mode=1, match_mode=2).
-// The player's tier is not known here either, so the Bronze formula is used
-// (no point loss), which also matches the settlement's "> 0" gate.
-func (m *Match) brRankPoints(p *session, win bool) int32 {
-	if !m.isBR() || (m.s != nil && m.s.player.MatchMode != 2) {
-		return 0
+// playerResult builds one player's settlement row. placement is only used in BR.
+func (m *Match) playerResult(p *session, win bool, placement int) *pb.PlayerResult {
+	kills := int32(m.kills[p.entityID])
+	coins := kills * settleCoinPerKill
+	xp := kills*settleXPPerKill + settleLoseXP
+	if win {
+		coins += settleWinCoins
+		xp = kills*settleXPPerKill + settleWinXP
 	}
-	placement := m.brPlacement(p, win)
-	survival := int(time.Since(m.matchStart).Seconds())
-	if t, ok := m.brDiedAt[p.entityID]; ok {
-		survival = int(t.Sub(m.matchStart).Seconds())
+	m.publishDetail(p, placement)
+	return &pb.PlayerResult{
+		AccountId:  int64(p.player.AccountID),
+		Coins:      coins,
+		Kills:      kills,
+		Deaths:     int32(m.deaths[p.entityID]),
+		Win:        win,
+		Xp:         xp,
+		Damage:     int32(m.damage[p.entityID]),
+		RankPoints: m.brRankPoints(p, placement),
 	}
-	return int32(CalculateBRRankedDelta(RankBronze, placement, len(m.players),
-		int(m.kills[p.entityID]), int(m.damage[p.entityID]), survival))
 }
 
-// brPlacement ranks a player by elimination time: the winning team is 1st, players
-// still alive come next, and the earliest eliminated player places last.
-func (m *Match) brPlacement(p *session, win bool) int {
-	if win {
+// publishDetail stores the counters PlayerResult has no field for, where the settlement worker looks for
+// them (Elite Pass missions, BR placement on the result screen).
+func (m *Match) publishDetail(p *session, placement int) {
+	if eventBus == nil {
+		return
+	}
+	detail := map[string]int{
+		"medkits":          p.medkitsUsed,
+		"gloo_walls":       p.gloosPlaced,
+		"shotgun_kills":    p.shotgunKills,
+		"revives":          p.revives,
+		"distance_m":       int(p.walked),
+		"duration_seconds": int(time.Since(m.matchStart).Seconds()),
+		"team":             int(p.team),
+	}
+	if m.isBR() {
+		detail["placement"] = placement
+		detail["participants"] = m.brParticipants()
+		detail["survival_seconds"] = int(m.survival(p).Seconds())
+		if p.player.MatchMode == 2 {
+			detail["rank_score"], detail["battle_score"] = m.brRankParts(p, placement)
+		}
+	}
+	raw, _ := json.Marshal(detail)
+	eventBus.SetAsync(fmt.Sprintf("epmatch:%s:%d", m.matchIDString(), p.player.AccountID), raw, 2*time.Hour)
+}
+
+// survival is how long the player stayed alive in this match.
+func (m *Match) survival(p *session) time.Duration {
+	if t, ok := m.brDiedAt[p.entityID]; ok {
+		return max(t.Sub(m.matchStart), 0)
+	}
+	return max(time.Since(m.matchStart), 0)
+}
+
+// keepResultOfLeaver stores the result of a player who leaves a running BR match, so an eliminated
+// player who goes back to the lobby before the end still gets the ranked points.
+func (m *Match) keepResultOfLeaver(p *session) {
+	if !m.isBR() || m.ended || (m.phase != phFight && m.phase != phMatchEndPause) {
+		return
+	}
+	win := m.winnerTeam != 0 && p.team == m.winnerTeam
+	r := m.playerResult(p, win, m.brPlacement(p))
+	if !win && m.lifeOf(p.entityID) != lifeDead {
+		r.RankPoints = 0 // walked out alive: nothing earned
+	}
+	m.brLeft = append(m.brLeft, r)
+}
+
+// brRankPoints returns the BR ranked points for one player (0 outside ranked BR). The player's tier
+// is not known here, so the Bronze formula is used: no point loss.
+func (m *Match) brRankPoints(p *session, placement int) int32 {
+	if !m.isBR() || p.player.MatchMode != 2 {
+		return 0
+	}
+	rank, battle := m.brRankParts(p, placement)
+	return int32(rank + battle)
+}
+
+func (m *Match) brRankParts(p *session, placement int) (rank, battle int) {
+	return brRankedParts(RankBronze, placement, m.brParticipants(),
+		int(m.kills[p.entityID]), int(m.damage[p.entityID]), int(m.survival(p).Seconds()))
+}
+
+// brParticipants is everybody who takes part in this BR match: humans (also those who left) and bots,
+// counting bots that have yet to spawn.
+func (m *Match) brParticipants() int {
+	return len(m.players) + len(m.brLeft) + len(m.bots) + m.brBotsPending()
+}
+
+func (m *Match) brBotsPending() int {
+	if m.brWantsBots() && !m.brBotsSpawned {
+		return brBotCount
+	}
+	return 0
+}
+
+// brPlacement ranks a player: 1 + everybody who outlived them. A player on the winning team is 1st.
+func (m *Match) brPlacement(p *session) int {
+	if !m.isBR() || (m.winnerTeam != 0 && p.team == m.winnerTeam) {
 		return 1
 	}
 	died, dead := m.brDiedAt[p.entityID]
-	place := 1
-	for _, o := range m.players {
-		if o == p {
-			continue
-		}
-		if m.winnerTeam != 0 && o.team == m.winnerTeam {
-			place++ // winners always place ahead
-			continue
-		}
-		od, odead := m.brDiedAt[o.entityID]
-		if !dead && !odead {
-			continue // both survived: share the better place
-		}
+	place := 1 + m.brBotsPending()
+	outlived := func(entity uint32) {
+		od, odead := m.brDiedAt[entity]
 		if !odead || (dead && od.After(died)) {
 			place++
 		}
+	}
+	for _, o := range m.players {
+		if o != p && o.team != p.team {
+			outlived(o.entityID)
+		}
+	}
+	for _, b := range m.bots {
+		outlived(b.entity)
 	}
 	return place
 }
@@ -115,6 +177,9 @@ func (m *Match) matchIDString() string {
 		if p.player.MatchID != 0 {
 			return fmt.Sprintf("%d", p.player.MatchID)
 		}
+	}
+	if m.s != nil && m.s.player.MatchID != 0 { // everybody has left: it is still the same match
+		return fmt.Sprintf("%d", m.s.player.MatchID)
 	}
 	return fmt.Sprintf("%s-%d", cfg.nodeID, m.matchStart.UnixNano())
 }

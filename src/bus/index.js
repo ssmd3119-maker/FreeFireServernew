@@ -147,6 +147,15 @@ class Bus {
     return out;
   }
 
+  /** Batch read of <prefix><id> keys — returns { id: value } for the ones that exist. */
+  async getMany(prefix, ids) {
+    if (!ids || !ids.length) return {};
+    const vals = await this.pub.mget(ids.map((id) => prefix + id));
+    const out = {};
+    ids.forEach((id, i) => { if (vals[i]) out[id] = vals[i]; });
+    return out;
+  }
+
   /** Refresh the presence TTL for many accounts in one round-trip (pipeline). */
   async refreshPresence(accountIds, ttlSec) {
     if (!accountIds || !accountIds.length) return;

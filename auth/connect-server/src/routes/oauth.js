@@ -54,7 +54,7 @@ module.exports = function registerOAuthRoutes(app, { guests }) {
     if (!result.ok) return oauthInvalidGrant(res);
 
     const user = result.user;
-    const { access_token, access_expiry } = await refreshAccessToken(guests, user.open_id);
+    const { access_token, access_expiry, refresh_token, refresh_expiry } = await refreshAccessToken(guests, user.open_id);
 
     req.log && req.log.info({ uid: user.uid }, 'access token refreshed');
 
@@ -62,8 +62,8 @@ module.exports = function registerOAuthRoutes(app, { guests }) {
       access_token,
       expiry_time: access_expiry,
       open_id: user.open_id,
-      refresh_token: user.refresh_token,
-      refresh_expiry_time: user.refresh_expiry,
+      refresh_token,
+      refresh_expiry_time: refresh_expiry,
       token_type: 'Bearer',
       uid: Number(user.uid),
     });

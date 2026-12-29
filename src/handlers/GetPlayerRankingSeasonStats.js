@@ -8,34 +8,37 @@
 'use strict';
 
 const { requireAccount } = require('./_shared');
+const { getRepo } = require('../db/repo');
+const { SEASON_ID, state } = require('./_brRanking');
 
-function handleGetPlayerRankingSeasonStats(reqObj, ctx) {
-  const account = requireAccount(ctx);
+async function handleGetPlayerRankingSeasonStats(reqObj, ctx) {
+  const requester = requireAccount(ctx);
+  if (!requester) return {};
+  const repo = getRepo();
+  const id = Number((reqObj && reqObj.account_id) || requester.uid);
+  const account = id === Number(requester.uid) ? requester : await repo.getById(id);
   if (!account) return {};
-
-  const cs = account.cs_stats || {};
-  const gamesPlayed = cs.games_played || 0;
-  const wins = cs.wins || 0;
-  const kills = cs.kills || 0;
-  const damage = cs.damage || 0;
-
+  let stats = {};
+  try {
+    stats = await repo.getModeStats(id, 1, 2);
+  } catch (e) {
+    ctx.logger.warn(`[BRRank] season stats uid=${id}: ${e.message}`);
+  }
+  const s = state(account);
   return {
-    account_id: account.uid,
-    season_id: 1,
-    games_played: gamesPlayed,
-    max_rank: account.rank || 1,
-    max_ranking_points: account.ranking_points || 1000,
-    wins: wins,
-    top_10_percent_times: wins,
-    top_50_percent_times: gamesPlayed,
-    survival_time: cs.survival_time || 0,
-    moving_distance: cs.distance_travelled || 0,
-    kills: kills,
-    damage: damage,
-    one_game_most_kills: cs.highest_kills || 0,
-    one_game_most_damage: cs.damage || 0,
-    head_shot_kills: cs.headshots || 0,
-    revivals: cs.revivals || 0
+    account_id: id,
+    season_id: SEASON_ID,
+    games_played: stats.games || 0,
+    max_rank: s.max_rank,
+    max_ranking_points: s.max_ranking_points,
+    wins: stats.wins || 0,
+    top_10_percent_times: stats.top10 || 0,
+    top_50_percent_times: stats.top50 || 0,
+    survival_time: stats.survival || 0,
+    kills: stats.kills || 0,
+    damage: stats.damage || 0,
+    one_game_most_kills: stats.max_kills || 0,
+    one_game_most_damage: stats.max_damage || 0
   };
 }
 

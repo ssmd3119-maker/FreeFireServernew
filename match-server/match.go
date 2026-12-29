@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
+	"math"
 	"time"
 
 	"libmadoka/match-server/anticheat"
+	"libmadoka/match-server/bus/pb"
 	"libmadoka/match-server/message"
 	"libmadoka/match-server/packet"
 )
@@ -20,6 +23,7 @@ type Match struct {
 	s          *session   // the primary (first) human, == players[0]; single-client paths still read it
 	players    []*session // the match roster (humans), filled at join by addPlayer; broadcasts fan over it
 	nextSlot   byte       // monotonic participant-slot allocator (allocSlot): slot 1 = 1st human, 2 = bot
+	key        matchKey   // mode + match id this match was created for (immutable)
 	reserved   int        // slots handed out (manager-owned under matchManager.mu) — race-safe routing view
 	phase      csPhase
 	deadline   time.Time     // when the current phase transitions; a holdDur (far-future) deadline = condition-based (Fight) / hold
@@ -31,23 +35,32 @@ type Match struct {
 	done       chan struct{}
 
 	// Shared world state (moved off the session in Step 4a — the whole match sees ONE of each).
-	round       int               // 1-based CS round
-	teamScore   [2]uint8          // rounds won: [0]=local (faction 0), [1]=enemy (faction 1)
-	lossStreak  [2]uint8          // consecutive rounds LOST per team (drives the CS loss-bonus ladder)
-	firstBlood  uint32            // entity that got THIS round's first cross-team kill (0 = none yet); reset each round in endFight
-	reseedCount int               // how many times the cmd-101 roster has been re-emitted for the replay recording (see reseedJoinBurst)
-	lastReseed  time.Time         // throttle marker for the reseed window
-	wheelKicked bool              // whether the one-shot replay weapon-wheel kick (cmd-108 on-hand toggle) has fired (see kickObserverWheel)
-	settings    matchSettings     // per-match CS config (round count / economy); defaults + custom-room overrides
-	matchStart  time.Time         // CS clock origin (phase countdowns read param - secondsSinceMatchStart)
-	tpSeq       uint32            // force-teleport token sequence (round-transition repositions)
-	arena       csArena           // spawn city for the current round (re-picked each round)
-	bot         joinPlayer        // the current-round enemy bot (becomes a roster *player in 4c)
-	botEntity   uint32            // the (fixed) enemy bot entity id
-	hp          map[uint32]uint16 // entity id -> current HP (player + bot); splits to per-player in 4c
-	kills       map[uint32]uint16 // entity id -> match kill count (scoreboard, PRI field 10)
-	deaths      map[uint32]uint16 // entity id -> match death count (PRI field 29)
-	damage      map[uint32]uint32 // entity id -> total damage dealt (PRI field 31)
+	round         int                  // 1-based CS round
+	teamScore     [2]uint8             // rounds won: [0]=local (faction 0), [1]=enemy (faction 1)
+	lossStreak    [2]uint8             // consecutive rounds LOST per team (drives the CS loss-bonus ladder)
+	firstBlood    uint32               // entity that got THIS round's first cross-team kill (0 = none yet); reset each round in endFight
+	reseedCount   int                  // how many times the cmd-101 roster has been re-emitted for the replay recording (see reseedJoinBurst)
+	lastReseed    time.Time            // throttle marker for the reseed window
+	wheelKicked   bool                 // whether the one-shot replay weapon-wheel kick (cmd-108 on-hand toggle) has fired (see kickObserverWheel)
+	settings      matchSettings        // per-match CS config (round count / economy); defaults + custom-room overrides
+	matchStart    time.Time            // CS clock origin (phase countdowns read param - secondsSinceMatchStart)
+	tpSeq         uint32               // force-teleport token sequence (round-transition repositions)
+	arena         csArena              // spawn city for the current round (re-picked each round)
+	bot           joinPlayer           // the current-round enemy bot (becomes a roster *player in 4c)
+	botEntity     uint32               // the (fixed) enemy bot entity id
+	bots          []*botAgent          // multi-bot AI agents (CS 4v4 fill + BR roaming/shooting bots)
+	botsSpawned   bool                 // CS bots already spawned
+	brBotsSpawned bool                 // BR bots already spawned
+	botSeq        byte                 // monotonic AI bot slot/id counter
+	lastBotTick   time.Time            // last AI bot step timestamp
+	hp            map[uint32]uint16    // entity id -> current HP (player + bot); splits to per-player in 4c
+	kills         map[uint32]uint16    // entity id -> match kill count (scoreboard, PRI field 10)
+	deaths        map[uint32]uint16    // entity id -> match death count (PRI field 29)
+	damage        map[uint32]uint32    // entity id -> total damage dealt (PRI field 31)
+	diedAt        map[uint32]time.Time // entity id -> last death
+	inGameAt      time.Time            // last refresh of the ingame:<uid> keys
+	hpDirty       bool                 // an HP changed since the last PRI (see flushHP)
+	lastHPPush    time.Time
 
 	// Shared world objects: placed gloo walls (FIFO, walls[0] oldest) + ground-loot boxes.
 	walls           []*iceWall
@@ -60,6 +73,7 @@ type Match struct {
 	// Zone state (during Fight), replacing runSafeZone's goroutine + tickers.
 	zoneOn          bool
 	zoneCenter      message.Vec3
+	zoneNext        message.Vec3 // BR: centre of the next (inner) circle
 	zoneOuterR      float64
 	zoneInnerR      float64
 	zoneWaitEnd     time.Time // wait stage ends (shrink begins) here
@@ -84,12 +98,20 @@ type Match struct {
 	revived     []*session       // players revived this round-transition — they get a fresh base loadout; survivors keep theirs
 	arenasUsed  map[csArena]bool // arena -> true for arenas already used this match (avoid repeats)
 	airDropID   uint32           // monotonic AirDrop counter (each drop gets a unique id for client dedup)
+	airDrops    int              // later supply drops sent in this match
+	lastAirDrop time.Time        // when the last one was sent
 
-	// Battle Royale plane phase: after the plane-jump teleport (Y=320), players skydive for
-	// brLandDur then get force-landed to valid ground positions on the actual map.
-	brLandDeadline  time.Time            // when to force-land everyone (zero = not in plane phase)
-	brLanded        bool                 // true after the forced landing has fired
-	brFightStart    time.Time            // when the BR Fight/plane phase began — anchors FlightLine.Time
+	// Battle Royale opening (airplane -> skydive -> parachute -> landing), see brflight.go.
+	brFlight        *message.FlightLine  // the airplane route of this match
+	brCarryAt       time.Time            // when the carried players were last moved
+	brHold          bool                 // the clock is held at 0 until the players' battle scenes are loaded
+	brHoldUntil     time.Time            // take off at the latest here
+	brLandDeadline  time.Time            // the opening is over for everybody who is not in the air
+	brLanded        bool                 // everybody has landed
+	brFightStart    time.Time            // take-off time
+	brStartTeams    int                  // human teams on board at take-off
+	brLeft          []*pb.PlayerResult   // results of players who left a running BR match early
+	leapPoints      []message.Vec3       // Leap of Faith jump points offered this match
 	brDiedAt        map[uint32]time.Time // BR elimination time per entity (placement for ranked points)
 	training        bool
 	trainingRespawn map[uint32]time.Time
@@ -122,7 +144,7 @@ const (
 	clientFixedDelta = 0.033                   // client Time.fixedDeltaTime — the server clock advances 1/this ticks per second, so CurrentServerTime = clientFixedDelta × CEDJCPLOLNE (see serverTick / message.PlayerJoin)
 	setupGapDur      = 1000 * time.Millisecond // bindPRIs -> Waiting gap (was the csSyncLoop sleep)
 	setupWaitDur     = 3000 * time.Millisecond // brief Waiting intro before the shop opens (was shopWarmup)
-	waitPlayersDur   = 30 * time.Second        // "Waiting for players" hold DURING Prepare: proceed EARLY when teams balance (teamsReady), else at this deadline fall back to a bot (MATCH_BOT) or cancel
+	waitPlayersDur   = 3 * time.Second         // fast start for solo/bot matches (was 30s)
 	cancelHoldDur    = 10 * time.Second        // "Match cancelled" (field 5 CutShort) hold before ReturnToLobby + reap — matches the client's fixed 10s CutShort countdown
 	bindDelay        = 150 * time.Millisecond  // small settle before a rebind / the intro reveal
 	matchEndPause    = 500 * time.Millisecond  // pause on the final kill before cmd 103
@@ -130,8 +152,8 @@ const (
 	holdDur          = 6 * time.Hour           // Fight/MatchEnd/held-Prepare: a fixed far-future deadline so phaseParam stays CONSTANT across the phase (a drifting param makes the client re-fire the round-start each tick)
 
 	matchStatsHold = 20 * time.Second  // hold on the end-of-match stats screen before tearing the match down (so a rejoin gets a fresh match)
-	brPlaneDur     = 120 * time.Second // plane phase: client rides the plane path, jumps, parachutes. The force-land is only a safety net for players who never report a real landing.
-	brWaitDur      = 30 * time.Second  // time on Waiting Island before the plane jump (BR only)
+	brPlaneDur     = 180 * time.Second // airplane + skydive + parachute; after this everybody not in the air counts as landed
+	brWaitDur      = 40 * time.Second  // time on Waiting Island (BR only); the client's "10" shows at about 30 s
 )
 
 // griPhase maps a csPhase to the client GRI phase to stream, or ok=false to stream nothing
@@ -144,16 +166,6 @@ func (m *Match) griPhase(ph csPhase) (uint16, bool) {
 			// the top Waiting Island countdown banner ("Match starts in XXs") until BattleStart.
 			return message.CSPhaseWaiting, true
 		case phFight, phMatchEndPause:
-			if ph == phFight && m.brFlightActive() {
-				// Airplane/skydive window: stream clock-only (no GRI phase) so the client runs
-				// its OWN flight → skydive → parachute → land sequence from the FlightLine in
-				// cmd 100. Streaming CSPhaseFight here (the CS "ground combat" phase) drops the
-				// spawn fences and makes the client plant its pawn on the ground, ignoring the
-				// airplane — which is why the player dropped straight down and the plane never
-				// appeared. We resume CSPhaseFight the moment the player lands or the force-land
-				// deadline fires (see brFlightActive / advancePhase).
-				return 0, false
-			}
 			return message.CSPhaseFight, true
 		case phMatchEnd, phCancelled:
 			return message.CSPhasePost, true
@@ -179,27 +191,11 @@ func (m *Match) griPhase(ph csPhase) (uint16, bool) {
 	}
 }
 
-// brFlightActive reports whether Battle Royale is inside the airplane/skydive window — the
-// plane phase has begun (brLandDeadline is set) and neither the local player's real landing
-// nor the force-land safety net has completed. griPhase uses it to withhold CSPhaseFight while
-// flying (see there). The 120s force-land in advancePhase remains the backstop, and a real
-// landing (brLanded, set in handleClientPos once the pawn touches down after being airborne)
-// ends the window early so ground combat unlocks the instant the player lands.
-func (m *Match) brFlightActive() bool {
-	if !m.isBR() || m.brLandDeadline.IsZero() || m.brLanded {
-		return false
-	}
-	if m.s != nil && m.s.brLanded {
-		return false
-	}
-	return time.Now().Before(m.brLandDeadline)
-}
-
 // newMatch creates the Match a session belongs to, wiring the back-reference both ways. In Step 4
 // it is created 1:1 with the session (from main.go); Step 4b hands match creation to the
 // MatchManager so multiple players can share one match.
 func newMatch(s *session) *Match {
-	m := &Match{s: s, mailbox: make(chan func(), 256), done: make(chan struct{}, 2)}
+	m := &Match{s: s, key: keyOf(s.player), mailbox: make(chan func(), 256), done: make(chan struct{}, 2)}
 	s.match = m
 	return m
 }
@@ -271,6 +267,8 @@ func (m *Match) removePlayer(s *session) {
 	if m.sessionByEntity(s.entityID) == nil {
 		return // already gone
 	}
+	m.keepResultOfLeaver(s)
+	m.markInGame(s, false)
 	// Tell the OTHERS "this player left" via cmd 102 (RUDP_PLAYER_QUIT) — the client removes just that
 	// entity. This was cmd 192 (PLAYER_QUIT_RES), the server's ack of the recipient's OWN quit, so every
 	// remaining client read it as "my quit was accepted" and left too — the mass disconnect.
@@ -442,7 +440,7 @@ func (m *Match) admitLater(s *session) {
 		fmt.Sprintf("cmd=101 self ent=%d %q", s.player.EntityID, s.player.Name))
 	for _, p := range m.players {
 		if p != s { // then the already-present humans
-			s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(p.player, m.serverTick()),
+			s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(m.joinInfo(p), m.serverTick()),
 				fmt.Sprintf("cmd=101 other ent=%d %q", p.player.EntityID, p.player.Name))
 		}
 	}
@@ -481,16 +479,8 @@ func (m *Match) admitLater(s *session) {
 // buildJoinMatchRes builds the cmd 100 JoinMatchRes packet, populating the flight path in BR mode.
 func (m *Match) buildJoinMatchRes(result uint32) []byte {
 	var flight *message.FlightLine
-	// Only provide the airplane route during the plane/battle phase (NOT on Waiting Island).
-	// FlightLine.Time is the match-second the flight starts; anchor it to the plane-phase
-	// start so the plane is at the START of its route when the client boards (after cmd 110),
-	// instead of having already flown off the map.
-	if m.isBR() && m.phase >= phFight {
-		var start float32
-		if !m.brFightStart.IsZero() {
-			start = float32(time.Since(m.brFightStart).Seconds())
-		}
-		flight = GetBRFlightLine(m.currentMapID(), start)
+	if m.isBR() && m.phase >= phFight { // not on the Waiting Island
+		flight = m.wireRoute()
 	}
 	mid := uint64(1)
 	if m.s != nil && m.s.player.MatchID != 0 {
@@ -519,18 +509,16 @@ func (m *Match) reconnectTakeover(old, fresh *session) {
 	log.Printf("[mm-udp] reconnectTakeover: re-routed ent=%#x to conn %v (mid=%d, phase=%v)",
 		old.entityID, old.remote, old.player.MatchID, m.phase)
 
-	// BR: do NOT pin the pawn to a fixed world position in the plane phase. Sending an explicit
-	// flight-start position makes the client spawn the pawn there and drop it in free-fall. Zero the
-	// spawn so cmd 101 reports (0,0,0) and the client instead boards the airplane via the FlightLine
-	// carried in cmd 100 (buildJoinMatchRes). After the plane phase the force-land repins everyone.
-	if m.isBR() {
-		old.brLanded = false
-		old.player.SpawnPos = message.Vec3{}
-		old.player.SpawnFace = message.Vec3{}
-		old.playerPos = message.Vec3{}
-		log.Printf("[mm-br] reconnectTakeover -> plane phase, SpawnPos zeroed for FlightLine boarding ent=%#x", old.entityID)
-	}
-	if antiCheat != nil && old.player.AccountID != 0 {
+	old.resetMovement()
+	if m.isBR() && m.phase == phFight && m.brFlight != nil {
+		now := time.Now()
+		old.brJoinAt = time.Time{}
+		if !old.brLanded && !old.brWasAirborne && m.brRatio(now) < float64(m.brFlight.EndJump) {
+			m.beginBoarding(old, now)
+			return
+		}
+		m.brResume(old, now)
+	} else if antiCheat != nil && old.player.AccountID != 0 {
 		antiCheat.SyncServerTeleport(old.player.AccountID, anticheat.Vec3{}, anticheat.Vec3{X: old.player.SpawnPos.X, Y: old.player.SpawnPos.Y, Z: old.player.SpawnPos.Z}, "reconnect_takeover")
 	}
 
@@ -553,13 +541,29 @@ func (m *Match) reissueJoin(s *session) {
 		fmt.Sprintf("cmd=101 GKBDLJFGGMI acc=%d ent=%d %q (rejoin)", s.player.AccountID, s.player.EntityID, s.player.Name))
 	for _, p := range m.players { // all roster humans (self already sent first) + the bot
 		if p != s {
-			s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(p.player, m.serverTick()),
+			s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(m.joinInfo(p), m.serverTick()),
 				fmt.Sprintf("cmd=101 rejoin other acc=%d ent=%d %q", p.player.AccountID, p.player.EntityID, p.player.Name))
+		}
+	}
+	for _, b := range m.bots {
+		if m.lifeOf(b.entity) == lifeAlive {
+			info := b.info
+			info.SpawnPos = b.pos
+			s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(info, m.serverTick()), fmt.Sprintf("cmd=101 AI_BOT ent=%#x (rejoin)", b.entity))
 		}
 	}
 	if m.botEntity != 0 {
 		s.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(m.bot, m.serverTick()),
 			fmt.Sprintf("cmd=101 BOT acc=%d ent=%#x %q (rejoin)", m.bot.AccountID, m.bot.EntityID, m.bot.Name))
+	}
+	// The fresh scene holds no items: give the player their own inventory back, and everyone else's.
+	for _, p := range m.players {
+		if len(p.clientUIDs) == 0 && len(p.equipment) == 0 {
+			continue
+		}
+		s.sendDataLog(packet.CmdSyncInventory, p.currentInventorySync(), fmt.Sprintf("cmd=174 ent=%#x inventory (rejoin)", p.entityID))
+		p.resendEquipTo(s)
+		p.resendAttachTo(s)
 	}
 	s.sendDataLog(packet.CmdJoinMatchFinished, message.JoinMatchFinished(), "cmd=130 JoinMatchFinished (rejoin)")
 	// NOTE: Do NOT send CmdBattleStart (110) here on reconnect.
@@ -568,45 +572,11 @@ func (m *Match) reissueJoin(s *session) {
 	// cmd 110 is broadcast exactly once by the phase machine when phPrepare ends.
 	s.sendDataLog(packet.CmdSyncRegionActivities, message.SyncRegionActivitiesDefault(),
 		"cmd=176 SYNC_REGION_ACTIVITIES (rejoin) — trigger dynamic-prefab visibility (jump pads/boxes)")
+	m.resyncLeap(s)
 	m.bindAll()              // everyone re-binds so the cmd 900 PRI routes the reconnected RepID
 	s.broadcastZone()        // draw the current safe zone for the reconnected player
 	m.broadcastZoneIndex()   // name the current city in the round-intro UI
 	m.resyncAllContainers(s) // send all active map crates and airdrop boxes
-}
-
-// prepareBRSpawn sets the player's spawn for Battle Royale.
-// During the plane phase SpawnPos is zeroed so cmd 101 lets the client board the airplane via the
-// FlightLine; after the land deadline it force-lands the player to a ground position.
-func (m *Match) prepareBRSpawn(s *session) {
-	landing := !m.brLandDeadline.IsZero() && !time.Now().Before(m.brLandDeadline) // plane phase over?
-	if landing {
-		pos, face := GetBRGroundLanding(s.player.MapID, int(s.slot)-1)
-		s.player.SpawnPos = pos
-		s.player.SpawnFace = face
-		s.playerPos = pos
-		if antiCheat != nil && s.player.AccountID != 0 {
-			antiCheat.SyncServerTeleport(s.player.AccountID, anticheat.Vec3{}, anticheat.Vec3{X: pos.X, Y: pos.Y, Z: pos.Z}, "br_ground_landing")
-		}
-		log.Printf("[mm-br] prepareBRSpawn -> ground (%.1f,%.1f,%.1f) ent=%#x", pos.X, pos.Y, pos.Z, s.entityID)
-	} else {
-		// Plane phase: report (0,0,0) so the client positions the pawn on the airplane.
-		s.player.SpawnPos = message.Vec3{}
-		s.player.SpawnFace = message.Vec3{}
-		s.playerPos = message.Vec3{}
-		if antiCheat != nil && s.player.AccountID != 0 {
-			antiCheat.SyncServerTeleport(s.player.AccountID, anticheat.Vec3{}, anticheat.Vec3{}, "br_plane_boarding")
-		}
-		log.Printf("[mm-br] prepareBRSpawn -> plane phase (SpawnPos zeroed for FlightLine boarding) ent=%#x", s.entityID)
-	}
-}
-
-// teleportBRPlayer sends the authoritative CmdTeleport after the client pawn has been bound.
-func (m *Match) teleportBRPlayer(s *session) {
-	pos := s.player.SpawnPos
-	face := s.player.SpawnFace
-	m.tpSeq++
-	m.broadcastData(packet.CmdTeleport, message.ForceTeleport(s.entityID, m.tpSeq, pos, face, 0),
-		fmt.Sprintf("cmd=145 BR pin ent=%#x pos=(%.1f,%.1f,%.1f)", s.entityID, pos.X, pos.Y, pos.Z))
 }
 
 // startCSMatch launches the match's tick loop once per session. Safe to call from both the
@@ -650,8 +620,14 @@ func (m *Match) run() {
 			return
 		case fn := <-m.mailbox: // an inbound gameplay handler — runs here so run() owns all match state
 			fn()
+			m.flushHP(time.Now())
 		case now := <-t.C:
+			m.flushHP(now)
 			if len(m.players) == 0 { // every human left -> stop the loop (the defer reaps the match)
+				if len(m.brLeft) > 0 && !m.ended {
+					m.winnerTeam = brBotTeam
+					m.publishResult() // nobody waited for the end: settle the players who left
+				}
 				log.Printf("[mm-udp] CS match loop stopped: roster empty")
 				return
 			}
@@ -659,6 +635,13 @@ func (m *Match) run() {
 			// of its deadline; force the stream on a transition so the new phase's first GRI is
 			// not a stream interval behind (this is what made Prepare->Fight look ~1s late).
 			before := m.phase
+			m.stepBRFlight(now) // airplane clock + landing safety net
+			m.stepAirDrops(now)
+			for _, p := range m.players {
+				if m.lifeOf(p.entityID) == lifeAlive {
+					m.stockLoot(p)
+				}
+			}
 			m.advancePhase(now)
 			if m.phase != before || now.Sub(lastStream) >= priTick {
 				m.stream()
@@ -670,6 +653,7 @@ func (m *Match) run() {
 			m.stepKnock(now)        // bleed any downed players; a bleed-out finalizes a cmd-107 death
 			m.stepRescue(now)       // complete / cancel in-progress teammate revives
 			m.stepFlags(now)        // despawn emote-planted battle flags past their 60s lifetime
+			m.stepBots(now)         // AI bots: roam, chase, shoot, broadcast cmd-1001 movement
 			m.streamMovement()      // Step 6: relay each human's latest cmd-1001 state to the others
 			for _, p := range m.players {
 				p.stepHeal(now)        // medkit heal-over-time, per player (run()-driven)
@@ -681,11 +665,11 @@ func (m *Match) run() {
 				m.streamClock()
 				lastClock = now
 			}
+			m.refreshInGame(now)
 		}
 	}
 }
 
-// stream broadcasts the current phase's GRI + PRI for one tick (nothing during the silent
 // stream broadcasts the current phase's GRI + PRI for one tick (nothing during the silent
 // setup/intro-wait windows). Mirrors the old streamPhase inner body; sendVar fans out (Step 2).
 func (m *Match) stream() {
@@ -698,8 +682,8 @@ func (m *Match) stream() {
 	if m.phase == phSetupWait && !m.isBR() {
 		param = 0 // the brief Waiting intro shows no phase countdown in CS
 	}
-	s.sendVar(packet.CmdPRISync, m.priPayload(), 1)
 	if !m.isBR() {
+		s.sendVar(packet.CmdPRISync, m.priPayload(), 1)
 		state, stateDeadline := m.matchState()
 		s.sendVar(packet.CmdGRISync, message.CSGRIInit(m.settings.maxRound, uint8(m.round-1)), 1) // fields 1,2 (round config)
 		s.sendVar(packet.CmdGRISync, message.CSGRIMatchState(state, stateDeadline), 1)            // field 5 (waiting/cancel overlay)
@@ -710,11 +694,43 @@ func (m *Match) stream() {
 		}
 		s.sendVar(packet.CmdGRISync, message.CSGRIMatchPoint(uint8(point)), 1)
 	} else {
-		// In BR, stream the phase, timer, and Waiting Island countdown banner
+		// In BR, stream the phase, timer, and Waiting Island countdown banner. A player who is still in
+		// the airplane or in the air does not get the ground phase: the client runs the opening itself.
 		state, stateDeadline := m.matchState()
-		s.sendVar(packet.CmdGRISync, message.CSGRIMatchState(state, stateDeadline), 1)
-		s.sendVar(packet.CmdGRISync, message.CSGRIPhase(phase, param), 1)
+		pri := m.priPayload()
+		for _, p := range m.players {
+			if p.out == nil || !p.brJoinAt.IsZero() { // no pawn on that client yet
+				continue
+			}
+			p.out.sendRaw(frameVar(packet.CmdPRISync, pri, p.key))
+			p.out.sendRaw(frameVar(packet.CmdGRISync, m.brAliveGRI(), p.key))
+			if m.brInFlight(p) {
+				continue
+			}
+			p.out.sendRaw(frameVar(packet.CmdGRISync, message.CSGRIMatchState(state, stateDeadline), p.key))
+			p.out.sendRaw(frameVar(packet.CmdGRISync, message.CSGRIPhase(phase, param), p.key))
+		}
 	}
+}
+
+// brAlive is the number of the HUD's "Alive" counter: humans and bots that are not dead, and the bots
+// that join when the first player lands.
+func (m *Match) brAlive() int {
+	n := 0
+	for _, p := range m.players {
+		if m.lifeOf(p.entityID) != lifeDead {
+			n++
+		}
+	}
+	if m.phase >= phFight {
+		n += m.brBotsAlive() + m.brBotsPending()
+	}
+	return n
+}
+
+// brAliveGRI is field 0 of the client's match GRI, the alive player count.
+func (m *Match) brAliveGRI() []byte {
+	return message.ReplicationBlock([]message.RepEntry{{Type: message.RepU8, Field: 0, Value: uint64(m.brAlive())}})
 }
 
 // streamClock streams cmd 1000 (server clock) to every human in the roster so the CS countdowns
@@ -726,7 +742,7 @@ func (m *Match) streamClock() {
 	// use the same scale as the cmd-101 anchor (serverTick = seconds / clientFixedDelta ≈ ×30.303) — a
 	// bare ×30 makes the client clock run ~1% slow, so its interpolated SafeZone circle lags behind our
 	// real-time damage radius and the player takes damage while still visibly inside the zone.
-	tick := uint32(time.Since(m.matchStart).Seconds() / clientFixedDelta)
+	tick := m.serverTick()
 	pkt := &packet.Packet{SendOption: packet.SendUnreliable, Cmd: packet.CmdSyncServerTime, Flags: 0, Payload: message.SyncServerTime(tick)}
 	for _, p := range m.players {
 		if p.out != nil {
@@ -743,7 +759,7 @@ func (m *Match) streamClock() {
 // keeps the clock continuous across resends (a constant would snap the clock back each time). This is
 // the fix for the inflated clock (was CEDJCPLOLNE = EntityID ≈ 16.7M → CurrentServerTime ≈ 553,000 s).
 func (m *Match) serverTick() uint32 {
-	if m.matchStart.IsZero() {
+	if m.matchStart.IsZero() || m.brHold {
 		return 0
 	}
 	return uint32(time.Since(m.matchStart).Seconds() / clientFixedDelta)
@@ -755,27 +771,78 @@ func (m *Match) serverTick() uint32 {
 // to the sender too is what puts the recorder's OWN motion into its replay recording: the replay apply
 // forces skip-own OFF (IsReplayState), so the recorder's own entry moves its pawn on playback. The bot
 // is static and isn't relayed — the client keeps it at its cmd-101 spawn. The seq is the subtle part.
+//
+// A movement report is relayed the moment it arrives (relayMovement from handleClientPos). This timer
+// only repeats the state of a player whose client went quiet, so nobody waits for the next tick.
 func (m *Match) streamMovement() {
-	matchTime := int32(time.Since(m.matchStart).Seconds() * 30)
+	now := time.Now()
 	for _, sender := range m.players {
-		if len(sender.moveBody) != moveBodyLen || sender.moveBase == 0 {
-			continue
+		if now.Sub(sender.lastRelay) >= relayQuiet {
+			m.relayMovement(sender)
 		}
-		if sender.moveBaseTick == 0 {
-			sender.moveBaseTick = matchTime // capture on the first relay so the first relayed seq == moveBase
+	}
+}
+
+// relayQuiet is longer than the client's own report interval (~100 ms).
+const relayQuiet = 200 * time.Millisecond
+
+func (m *Match) relayMovement(sender *session) {
+	if len(sender.moveBody) != moveBodyLen || sender.moveBase == 0 {
+		return
+	}
+	matchTime := int32(time.Since(m.matchStart).Seconds() * 30)
+	if sender.moveBaseTick == 0 {
+		sender.moveBaseTick = matchTime // capture on the first relay so the first relayed seq == moveBase
+	}
+	// Seq = a LARGE per-player base (the first send-seq, clears the per-pawn gate whose stored seq
+	// inits ~1.78e9) advanced only by the 30Hz match-tick DELTA. The client interpolates over
+	// (newSeq-oldSeq) FRAMES with no clamp for remotes, so the delta must be small (~3 per 10Hz
+	// relay = the relay interval); the raw send-seq's ~99/update delta was the coast-after-stop.
+	seq := sender.moveBase + uint32(matchTime-sender.moveBaseTick)
+	if seq == sender.lastRelaySeq {
+		return // two reports within one client tick: the client would drop the second anyway
+	}
+	sender.lastRelay, sender.lastRelaySeq = time.Now(), seq
+	// cmd 1012 is the form this client build applies to remote pawns; the cmd 1001 copy below has the
+	// same seq, so a client that applied 1012 already drops it.
+	v2 := &packet.Packet{SendOption: packet.SendUnreliable, Cmd: packet.CmdClientPosV2, Flags: 0,
+		Payload: message.MoveBatchV2(matchTime, seq, []message.MoveEntryV2{humanMoveEntryV2(sender)})}
+	for _, recv := range m.players {
+		if recv != sender && recv.out != nil && (!m.training || m.trainingVisible(recv, sender)) {
+			recv.out.send(v2, "")
 		}
-		// Seq = a LARGE per-player base (the first send-seq, clears the per-pawn gate whose stored seq
-		// inits ~1.78e9) advanced only by the 30Hz match-tick DELTA. The client interpolates over
-		// (newSeq-oldSeq) FRAMES with no clamp for remotes, so the delta must be small (~3 per 10Hz
-		// relay = the relay interval); the raw send-seq's ~99/update delta was the coast-after-stop.
-		seq := sender.moveBase + uint32(matchTime-sender.moveBaseTick)
-		payload := message.MoveBatch(matchTime, seq, []message.MoveEntry{{Slot: sender.slot, Body: sender.moveBody}})
-		pkt := &packet.Packet{SendOption: packet.SendUnreliable, Cmd: packet.CmdClientPos, Flags: 0, Payload: payload}
-		for _, recv := range m.players {
-			if recv.out != nil { // incl. the sender — skip-own drops its own entry live; the recording keeps it for replay
-				recv.out.send(pkt, "")
-			}
+	}
+	payload := message.MoveBatch(matchTime, seq, []message.MoveEntry{{Slot: sender.slot, Body: sender.moveBody}})
+	pkt := &packet.Packet{SendOption: packet.SendUnreliable, Cmd: packet.CmdClientPos, Flags: 0, Payload: payload}
+	for _, recv := range m.players {
+		if recv.out != nil { // incl. the sender — skip-own drops its own entry live; the recording keeps it for replay
+			recv.out.send(pkt, "")
 		}
+	}
+}
+
+// humanMoveEntryV2 compresses a player's cmd 1001 body into the cmd 1012 entry: position, velocity and
+// state are copied, the move and aim directions become angle bytes (degrees * 255/360).
+func humanMoveEntryV2(p *session) message.MoveEntryV2 {
+	b := p.moveBody
+	i16 := func(off int) float64 { return float64(int16(binary.LittleEndian.Uint16(b[off:]))) }
+	yaw := func(x, z float64) byte {
+		if x == 0 && z == 0 {
+			return 0
+		}
+		return byte(math.Mod(math.Atan2(x, z)*180/math.Pi+360, 360) * 255 / 360)
+	}
+	aimX, aimY, aimZ := i16(30), i16(32), i16(34)
+	aimYaw := yaw(aimX, aimZ)
+	body := aimYaw
+	if x, z := i16(12), i16(16); x != 0 || z != 0 {
+		body = yaw(x, z)
+	}
+	pitch := math.Atan2(-aimY, math.Hypot(aimX, aimZ)) * 180 / math.Pi // Unity: positive looks down
+	return message.MoveEntryV2{
+		Slot: p.slot, Pos: b[0:12], Vel: b[22:28],
+		BodyYaw: body, AimYaw: aimYaw, AimPitch: byte(128 + pitch*255/360),
+		MoveState: b[28], Flag: b[29], Platform: b[36],
 	}
 }
 
@@ -820,10 +887,10 @@ func (m *Match) reseedJoinBurst() {
 		if recv.out == nil {
 			continue
 		}
-		recv.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(recv.player, tick), "cmd=101 replay-reseed self")
+		recv.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(m.joinInfo(recv), tick), "cmd=101 replay-reseed self")
 		for _, other := range m.players {
 			if other != recv {
-				recv.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(other.player, tick), "cmd=101 replay-reseed roster")
+				recv.sendDataLog(packet.CmdPlayerJoin, message.PlayerJoin(m.joinInfo(other), tick), "cmd=101 replay-reseed roster")
 			}
 		}
 		if m.botEntity != 0 {
@@ -912,6 +979,7 @@ func (m *Match) sendPull() {
 	}
 	for _, p := range m.players {
 		m.tpSeq++
+		p.placeAt(p.player.SpawnPos, p.player.SpawnFace, message.PhysWalking, message.PoseStanding, "round_spawn")
 		m.broadcastData(packet.CmdTeleport, message.ForceTeleport(p.entityID, m.tpSeq, p.player.SpawnPos, p.player.SpawnFace, 0), "")
 	}
 }
@@ -929,10 +997,10 @@ func (m *Match) isTraining() bool {
 	return m.s != nil && (m.s.player.MapID == 7 || m.s.player.GameMode == 23)
 }
 
-// isLoneWolf reports whether this match is Lone Wolf 1v1.
-func (m *Match) isLoneWolf() bool {
-	return m.s != nil && m.s.player.GameMode == 49
-}
+// isLoneWolf reports whether this match is Lone Wolf 1v1 (43 = CrossRoad, 49 = LabMap).
+func (m *Match) isLoneWolf() bool { return m.s != nil && isLoneWolfMode(m.s.player.GameMode) }
+
+func isLoneWolfMode(gameMode uint32) bool { return gameMode == 43 || gameMode == 49 }
 
 // enterPrepare enters the Prepare phase (CS buy phase / BR Waiting Island countdown): opens
 // the buy phase when players arrive (startBuyPhase) or cancels at the deadline. With enough players, or on
@@ -945,10 +1013,6 @@ func (m *Match) enterPrepare(now time.Time) {
 		return
 	}
 	if m.isBR() {
-		// Battle Royale mode: spawn opponent bot so solo player has enemies to fight
-		if m.botEntity == 0 {
-			m.spawnFallbackBot()
-		}
 		// BR gets a full 30s Waiting Island phase before the plane jump
 		m.started = true
 		m.enter(now, phPrepare, brWaitDur)
@@ -962,12 +1026,8 @@ func (m *Match) enterPrepare(now time.Time) {
 	if !m.started && !m.teamsReady() {
 		if m.settings.isCustom {
 			// Custom room: the "enough players" wait/cancel is matchmaking-only. Start NOW instead of the
-			// 30s hold — filling the bot opponent immediately when MATCH_BOT is on (the match server is
-			// solo-vs-bot, so a lone host still needs an enemy). A balanced multi-human room already has
-			// teamsReady()==true and never reaches here.
-			if cfg.matchBot && m.botEntity == 0 {
-				m.spawnFallbackBot()
-			}
+			// 30s hold; startBuyPhase fills the empty places with AI bots when MATCH_BOT is on. A balanced
+			// multi-human room already has teamsReady()==true and never reaches here.
 			m.startBuyPhase(now)
 			return
 		}
@@ -982,19 +1042,13 @@ func (m *Match) enterPrepare(now time.Time) {
 // and starts the safe zone. holdDur only feeds phaseParam a stable countdown; advancePhase ends
 // Fight via the condition check, which runs before the deadline check.
 func (m *Match) startFight(now time.Time) {
+	if m.isBR() {
+		m.startBRFlight(now) // zone and airdrop start at take-off
+		return
+	}
 	m.enter(now, phFight, holdDur)
 	m.startZone()
 	m.spawnAirDrop() // spawn the first AirDrop crate at fight start
-
-	if m.isBR() {
-		m.arena.City = ""
-		m.reviveAll()             // Reset all HP, life states, and knocks from Waiting Island combat
-		m.spawnBRInitialMapLoot() // Spawn loot crates and weapon supply boxes across the whole map
-		m.brFightStart = now      // anchor FlightLine.Time to the plane-phase start
-		m.brLandDeadline = now.Add(brPlaneDur)
-		m.brLanded = false
-		log.Printf("[mm-br] BR BattleStart sent — waiting for client scene reconnect (plane flight active) map=%d (land deadline in %v)", m.currentMapID(), brPlaneDur)
-	}
 }
 
 // teamsReady reports whether the roster is balanced enough to start: both teams have at least one human AND
@@ -1053,7 +1107,8 @@ func (m *Match) startBuyPhase(now time.Time) {
 	m.started = true
 	m.enter(now, phPrepare, cfg.buyPhase)
 	if first {
-		log.Printf("[mm-udp] match started (roster=%d bot=%#x) -> buy phase; locked to new joins", len(m.players), m.botEntity)
+		m.ensureCSBots()
+		log.Printf("[mm-udp] match started (roster=%d bot=%#x aiBots=%d) -> buy phase; locked to new joins", len(m.players), m.botEntity, len(m.bots))
 	}
 }
 
@@ -1065,96 +1120,20 @@ func (m *Match) enterCancel(now time.Time) {
 	log.Printf("[mm-udp] no opponents found in %s -> Match cancelled (return to lobby in %s)", waitPlayersDur, cancelHoldDur)
 }
 
-// spawnFallbackBot fills the enemy team with the bring-up bot when MATCH_BOT is set and the wait expired with
-// no real opponent, so a solo player can still test a match. It re-enables the bot the way admitFirst used
-// to: create its identity (near the primary player, facing them), seed HP/life, broadcast its cmd 101 join,
-// and rebind so its PRI replicates. See retireBot for the inverse.
-func (m *Match) spawnFallbackBot() {
-	m.botEntity = botEntityID
-	m.bot = botPlayer(m.s.player, m.botEntity)
-	m.hp[m.botEntity] = m.settings.maxHP
-	m.life[m.botEntity] = lifeAlive
-	m.broadcastData(packet.CmdPlayerJoin, message.PlayerJoin(m.bot, m.serverTick()),
-		fmt.Sprintf("cmd=101 BOT fallback ent=%#x (MATCH_BOT: no players found)", m.botEntity))
-	m.bindAll()
-	log.Printf("[mm-udp] MATCH_BOT: filled the opponent with a bot ent=%#x", m.botEntity)
-}
-
 // advancePhase runs the state machine each tick: Fight ends on a condition, every other phase
 // on its deadline. Each edge fires the side effects + moves to the next phase.
 func (m *Match) advancePhase(now time.Time) {
 	s := m.s
 	if m.phase == phFight { // condition-based, not a deadline
 		if m.isBR() {
-			// In Battle Royale mode: NO round transitions (it is a single continuous match).
-			// The match ends when there is a single surviving side:
-			//   * every human dead                       -> defeat (enemy team wins)
-			//   * the enemy bot (last opponent) dead and ≥1 human alive -> victory
-			aliveHumans := 0
-			for _, p := range m.players {
-				if m.lifeOf(p.entityID) == lifeAlive {
-					aliveHumans++
-				}
-			}
-			botAlive := m.botEntity != 0 && m.lifeOf(m.botEntity) == lifeAlive
-			switch {
-			case aliveHumans == 0:
-				m.matchWon = false
-				m.winnerTeam = enemyTeamID // the last standing side is the enemy -> humans LOSE
-				m.enter(now, phMatchEndPause, matchEndPause)
-			case m.botEntity != 0 && !botAlive:
-				// All opponents eliminated and at least one human survives -> BOOYAH.
-				m.matchWon = true
-				for _, p := range m.players {
-					if m.lifeOf(p.entityID) == lifeAlive {
-						m.winnerTeam = p.team
-						break
-					}
-				}
-				if m.winnerTeam == 0 {
-					m.winnerTeam = localTeamID
-				}
+			// One continuous match, no rounds: it ends when a single side is left.
+			if winner, over := m.brOutcome(); over {
+				m.winnerTeam = winner
+				m.matchWon = winner != brBotTeam
 				m.enter(now, phMatchEndPause, matchEndPause)
 			}
 		} else if m.teamAlive(localTeamID) == 0 || m.teamAlive(enemyTeamID) == 0 {
 			m.endFight(now) // CS mode: a whole team is down -> round over
-		}
-		// BR plane landing: after the skydive window, force-land anyone who never reported a real
-		// landing (fell through the map / never jumped). Players who landed on their own (brLanded)
-		// are left exactly where they are — the client is already running the plane→parachute→touchdown.
-		if m.isBR() && !m.brLanded && !m.brLandDeadline.IsZero() && now.After(m.brLandDeadline) {
-			m.brLanded = true
-			landed := 0
-			for i, p := range m.players {
-				if p.brLanded {
-					landed++
-					continue
-				}
-				m.tpSeq++
-				fromPos := p.playerPos
-				groundPos, groundFace := GetBRGroundLanding(p.player.MapID, i)
-				m.broadcastData(packet.CmdTeleport, message.ForceTeleport(p.entityID, m.tpSeq, groundPos, groundFace, 0),
-					fmt.Sprintf("cmd=145 BR force-land ent=%#x pos=(%.1f,%.1f,%.1f)", p.entityID, groundPos.X, groundPos.Y, groundPos.Z))
-				p.player.SpawnPos = groundPos
-				p.player.SpawnFace = groundFace
-				p.playerPos = groundPos
-				p.brLanded = true
-				// Register the forced landing with anti-cheat so movement checks
-				// don't flag the instant position jump as TELEPORT_HACK.
-				if antiCheat != nil && p.player.AccountID != 0 {
-					antiCheat.SyncServerTeleport(p.player.AccountID,
-						anticheat.Vec3{X: fromPos.X, Y: fromPos.Y, Z: fromPos.Z},
-						anticheat.Vec3{X: groundPos.X, Y: groundPos.Y, Z: groundPos.Z},
-						"br_force_land_deadline")
-				}
-			}
-			if m.botEntity != 0 {
-				m.tpSeq++
-				botPos, botFace := GetBRGroundLanding(m.s.player.MapID, len(m.players)+1)
-				m.broadcastData(packet.CmdTeleport, message.ForceTeleport(m.botEntity, m.tpSeq, botPos, botFace, 0),
-					fmt.Sprintf("cmd=145 BR bot force-land ent=%#x pos=(%.1f,%.1f,%.1f)", m.botEntity, botPos.X, botPos.Y, botPos.Z))
-			}
-			log.Printf("[mm-br] BR plane landing deadline passed: force-landed %d/%d players (map=%d)", len(m.players)-landed, len(m.players), m.currentMapID())
 		}
 		return
 	}
@@ -1197,9 +1176,6 @@ func (m *Match) advancePhase(now time.Time) {
 			}
 			m.startFight(now) // normal buy phase ended -> Fight
 		} else if cfg.matchBot || m.isBR() || m.isTraining() { // bot fill / start instead of cancelling
-			if m.botEntity == 0 {
-				m.spawnFallbackBot()
-			}
 			m.startBuyPhase(now)
 		} else {
 			m.enterCancel(now) // ... or cancel the match (Match cancelled -> lobby)
@@ -1212,6 +1188,7 @@ func (m *Match) advancePhase(now time.Time) {
 		m.postBannerEdge(now)
 	case phPostReviveBind:
 		m.bindAll() // rebind everyone after the revives so the streamed PRI HP lands on the pawns
+		m.clearGroundLoot()
 		reset := map[*session]bool{}
 		for _, p := range m.revived {
 			reset[p] = true
@@ -1301,7 +1278,12 @@ func (m *Match) endFight(now time.Time) {
 		p.player.SpawnPos, p.player.SpawnFace = m.arena.spawnFor(p.faction)
 	}
 	if m.botEntity != 0 {
-		m.bot = botPlayer(s.player, m.botEntity) // same entity, new spot near the primary player
+		// Place legacy fallback bot at the REAL enemy spawn Fence1 (never near team 1).
+		if m.arena.Fence1 != (message.Vec3{}) {
+			m.bot = botPlayerAt(m.arena.Fence1, faceToward(m.arena.Fence1, m.arena.Fence0), m.botEntity)
+		} else {
+			m.bot = botPlayer(s.player, m.botEntity)
+		}
 	}
 	log.Printf("[mm-udp] round transition -> arena=%q revivePlayer=%v %v", m.arena.City, m.revive, s.remote)
 	m.enter(now, phPostBanner, postToBlack)
@@ -1364,11 +1346,12 @@ func (m *Match) startZone() {
 			m.zoneOuterR = p.OuterR
 		}
 		m.zoneInnerR = p.InnerR
+		m.zoneNext = brNextCenter(m.zoneCenter, p.InnerR+brFirstCircleDrift, p.InnerR)
 		m.zoneWaitEnd = now.Add(p.WaitDur)
 		m.zoneShrink = false
 		m.zoneLastDmg = now
 		m.zoneOn = true
-		s.sendZone(0, m.zoneCenter, m.zoneOuterR, m.zoneCenter, m.zoneInnerR, message.ZoneWaiting, p.WaitDur)
+		s.sendZone(0, m.zoneCenter, m.zoneOuterR, m.zoneNext, m.zoneInnerR, message.ZoneWaiting, p.WaitDur)
 		log.Printf("[mm-br] BR Multi-Phase SafeZone started: Phase 0 (%s) r=%.0f->%.0f center=(%.0f,%.0f) wait=%v shrink=%v",
 			p.Name, m.zoneOuterR, m.zoneInnerR, m.zoneCenter.X, m.zoneCenter.Z, p.WaitDur, p.ShrinkDur)
 		return
@@ -1419,13 +1402,9 @@ func (m *Match) stepZone(now time.Time) {
 		if !m.zoneShrink && !now.Before(m.zoneWaitEnd) {
 			m.zoneShrink = true
 			m.zoneShrinkStart = now
-			s.sendZone(byte(m.brZonePhaseIdx), m.zoneCenter, m.zoneOuterR, m.zoneCenter, m.zoneInnerR, message.ZoneShrinking, p.ShrinkDur)
+			s.sendZone(byte(m.brZonePhaseIdx), m.zoneCenter, m.zoneOuterR, m.zoneNext, m.zoneInnerR, message.ZoneShrinking, p.ShrinkDur)
 			log.Printf("[mm-br] SafeZone Phase %d (%s) shrinking started: r=%.0f->%.0f dur=%v",
 				m.brZonePhaseIdx, p.Name, m.zoneOuterR, m.zoneInnerR, p.ShrinkDur)
-			// Periodic AirDrop spawning on odd zone phases (e.g. phases 1, 3, 5)
-			if m.brZonePhaseIdx%2 == 1 {
-				m.spawnAirDrop()
-			}
 		}
 
 		// 2. Shrink -> Next Phase transition
@@ -1435,10 +1414,11 @@ func (m *Match) stepZone(now time.Time) {
 				nextP := phases[m.brZonePhaseIdx]
 				m.zoneOuterR = m.zoneInnerR
 				m.zoneInnerR = nextP.InnerR
-				m.zoneCenter = brNextCenter(m.zoneCenter, m.zoneOuterR, m.zoneInnerR)
+				m.zoneCenter = m.zoneNext
+				m.zoneNext = brNextCenter(m.zoneCenter, m.zoneOuterR, m.zoneInnerR)
 				m.zoneShrink = false
 				m.zoneWaitEnd = now.Add(nextP.WaitDur)
-				s.sendZone(byte(m.brZonePhaseIdx), m.zoneCenter, m.zoneOuterR, m.zoneCenter, m.zoneInnerR, message.ZoneWaiting, nextP.WaitDur)
+				s.sendZone(byte(m.brZonePhaseIdx), m.zoneCenter, m.zoneOuterR, m.zoneNext, m.zoneInnerR, message.ZoneWaiting, nextP.WaitDur)
 				log.Printf("[mm-br] SafeZone advanced to Phase %d (%s): wait=%v shrink=%v r=%.0f->%.0f center=(%.0f,%.0f)",
 					m.brZonePhaseIdx, nextP.Name, nextP.WaitDur, nextP.ShrinkDur, m.zoneOuterR, m.zoneInnerR, m.zoneCenter.X, m.zoneCenter.Z)
 			}
@@ -1449,20 +1429,22 @@ func (m *Match) stepZone(now time.Time) {
 			return
 		}
 		m.zoneLastDmg = now
-		curR := m.zoneOuterR
-		if m.zoneShrink {
-			curR = lerpRadiusWithDur(m.zoneOuterR, m.zoneInnerR, now.Sub(m.zoneShrinkStart)-zoneClientLag, p.ShrinkDur)
+		curC, curR := m.zoneCenter, m.zoneOuterR
+		if m.zoneShrink { // where the client still draws the circle
+			elapsed := now.Sub(m.zoneShrinkStart) - zoneClientLag
+			curR = lerpRadiusWithDur(m.zoneOuterR, m.zoneInnerR, elapsed, p.ShrinkDur)
+			curC = lerpCenter(m.zoneCenter, m.zoneNext, elapsed, p.ShrinkDur)
 		}
 		dmg := p.DmgPerTick
 		if dmg <= 0 {
-			dmg = 1
+			return // the first circle is a warning only
 		}
 		for _, pl := range m.players {
-			if m.lifeOf(pl.entityID) != lifeAlive {
+			if m.lifeOf(pl.entityID) != lifeAlive || !pl.brLanded {
 				continue
 			}
 			pos := pl.playerPos
-			if d := dist2D(pos, m.zoneCenter); d > curR {
+			if d := dist2D(pos, curC); d > curR {
 				log.Printf("[mm-br] SafeZone damage: %#x %.0fm out (r=%.0f) at (%.0f,%.0f) -> -%d HP %v",
 					pl.entityID, d-curR, curR, pos.X, pos.Z, dmg, pl.remote)
 				m.applyDamage(pl.entityID, 0, uint16(dmg), 0)

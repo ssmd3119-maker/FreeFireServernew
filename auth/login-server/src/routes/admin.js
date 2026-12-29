@@ -5,9 +5,8 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { config, signState, createRateLimiter } = require('@auth/shared');
+const { config, signState, createRateLimiter, auditLog } = require('@auth/shared');
 
-const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || 'kyze-admin-2024').trim();
 const COMPOSE_PATH = process.env.COMPOSE_FILE_PATH || path.resolve(__dirname, '..', '..', '..', '..', 'docker-compose.yml');
 const COMPOSE_DIR = path.dirname(COMPOSE_PATH);
 
@@ -19,8 +18,14 @@ function createSession() {
   return token;
 }
 
+// Drop expired sessions so the map cannot grow forever.
+setInterval(() => {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  for (const [t, s] of sessions) if (s.created < cutoff) sessions.delete(t);
+}, 60 * 60 * 1000).unref();
+
 function requireAuth(req, res, next) {
-  const token = req.headers['x-admin-token'] || req.query.token;
+  const token = req.headers['x-admin-token']; // header only: URLs end up in logs
   if (!token || typeof token !== 'string' || !sessions.has(token)) {
     return res.status(401).json({ error: 'unauthorized' });
   }
@@ -124,24 +129,25 @@ function getDockerServices() {
 }
 
 const FALLBACK_SERVICES = [
-  { name: 'traefik', running: true, port: '80/443' },
-  { name: 'redis', running: true, port: '6379' },
-  { name: 'postgres', running: true, port: '5432' },
-  { name: 'auth-login', running: true, port: '25565' },
-  { name: 'auth-connect', running: true, port: '5000' },
-  { name: 'main', running: true, port: '19133' },
-  { name: 'login', running: true, port: '19132' },
-  { name: 'live', running: true, port: '19134' },
-  { name: 'gateway', running: true, port: '10300/tcp' },
-  { name: 'settlement', running: true, port: '-' },
-  { name: 'matchmaker', running: true, port: '-' },
-  { name: 'match', running: true, port: '10100/udp' },
+  { name: 'traefik', port: '80/443' },
+  { name: 'redis', port: '6379' },
+  { name: 'postgres', port: '5432' },
+  { name: 'auth-login', port: '25565' },
+  { name: 'auth-connect', port: '5000' },
+  { name: 'main', port: '19133' },
+  { name: 'login', port: '19132' },
+  { name: 'live', port: '19134' },
+  { name: 'gateway', port: '10300/tcp' },
+  { name: 'settlement', port: '-' },
+  { name: 'matchmaker', port: '-' },
+  { name: 'match', port: '10100/udp' },
 ];
 
 function getServiceStats(services) {
   if (!services.length) services = FALLBACK_SERVICES;
   const stats = {};
   for (const svc of services) {
+    const known = typeof svc.running === 'boolean';
     const running = svc.running === true;
     let pid = '-', cpu = 0, memBytes = 0, uptime = '-', restarts = 0, port = svc.port || '-';
     if (running && isDockerAvailable()) {
@@ -172,7 +178,7 @@ function getServiceStats(services) {
         if (pi) port = pi.trim();
       } catch (e) {}
     }
-    stats[svc.name] = { name: svc.name, running, status: running ? 'online' : 'offline', online: running, pid, cpu: Math.round(cpu * 10) / 10, memory: memBytes, uptime, restarts, port };
+    stats[svc.name] = { name: svc.name, running, status: !known ? 'unknown' : running ? 'online' : 'offline', online: running, pid, cpu: Math.round(cpu * 10) / 10, memory: memBytes, uptime, restarts, port };
   }
   return stats;
 }
@@ -218,37 +224,46 @@ function getDockerLogs(service, lines = 100) {
   }
 }
 
-async function findByUid(guests, uid) {
-  if (!guests || !guests.findByOpenId) return null;
-  const maxUid = guests.currentMaxUid ? await guests.currentMaxUid() : 0;
-  for (let i = 10000001; i <= Math.max(10000001, maxUid) && i < 10000001 + 20000; i++) {
-    const openId = `user-${i}`;
-    try {
-      const g = await guests.findByOpenId(openId);
-      if (g && String(g.uid) === String(uid)) return g;
-    } catch (e) {}
-  }
-  return null;
+// Never send credentials to the browser, not even to an admin.
+function publicPlayer(g) {
+  if (!g) return g;
+  const { access_token, refresh_token, password_hash, ...rest } = g;
+  return { ...rest, has_password: !!password_hash };
+}
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 module.exports = function registerAdminRoutes(app, { guests, accounts, keys, redeem, shop }) {
   // ── Auth ──────────────────────────────────────────────────────────
-  app.post('/admin/api/login', (req, res) => {
+  const adminLoginLimit = createRateLimiter({ windowMs: 5 * 60_000, max: 8, blockMs: 15 * 60_000 });
+
+  app.post('/admin/api/login', adminLoginLimit, (req, res) => {
+    if (!config.ADMIN_PASSWORD) {
+      return res.status(503).json({ error: 'Password sign-in is disabled. Set ADMIN_PASSWORD on the server.' });
+    }
     const { password } = req.body || {};
-    const expected = (process.env.ADMIN_PASSWORD || ADMIN_PASSWORD || 'kyze-admin-2024').trim();
-    if (!password || typeof password !== 'string') {
+    if (typeof password !== 'string' || !safeEqual(password.trim(), config.ADMIN_PASSWORD)) {
+      auditLog.loginFailed(req, { reason: 'admin_password', identifier: 'admin' });
       return res.status(401).json({ error: 'Invalid password' });
     }
-    const entered = password.trim();
-    if (entered !== expected) {
-      return res.status(401).json({ error: 'Invalid password' });
-    }
-    const token = createSession();
-    res.json({ token });
+    auditLog.append('admin_login', req, { meta: { method: 'password' } });
+    res.json({ token: createSession() });
+  });
+
+  app.post('/admin/api/logout', requireAuth, (req, res) => {
+    sessions.delete(req.headers['x-admin-token']);
+    res.json({ success: true });
   });
 
   // Begin Discord sign-in for the admin panel (role-gated on the callback).
   app.get('/admin/api/auth/discord', (req, res) => {
+    if (!config.DISCORD_ENABLED || !config.ADMIN_DISCORD_ROLE_ID || !config.ADMIN_DISCORD_GUILD_ID) {
+      return res.status(503).json({ error: 'Discord admin sign-in is not configured.' });
+    }
     const state = signState(
       {
         redirect_uri: 'fbconnect://success',
@@ -347,7 +362,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   app.post('/admin/api/services/:name/restart', requireAuth, (req, res) => {
-    if (!isDockerAvailable()) return res.json({ success: true, message: 'Docker not available from container.' });
+    if (!isDockerAvailable()) return res.status(501).json({ success: false, error: 'Service control needs Docker. On this host use scripts/stack.sh.' });
     const { name } = req.params;
     if (!isValidServiceName(name)) return res.status(400).json({ error: 'Invalid service name' });
     execFile('docker', ['compose', 'restart', name], { timeout: 30000, cwd: COMPOSE_DIR }, (err, stdout, stderr) => {
@@ -362,7 +377,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   app.post('/admin/api/services/:name/stop', requireAuth, (req, res) => {
-    if (!isDockerAvailable()) return res.json({ success: true, message: 'Docker not available from container.' });
+    if (!isDockerAvailable()) return res.status(501).json({ success: false, error: 'Service control needs Docker. On this host use scripts/stack.sh.' });
     const { name } = req.params;
     if (!isValidServiceName(name)) return res.status(400).json({ error: 'Invalid service name' });
     execFile('docker', ['compose', 'stop', name], { timeout: 30000, cwd: COMPOSE_DIR }, (err, stdout, stderr) => {
@@ -377,7 +392,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   app.post('/admin/api/services/:name/start', requireAuth, (req, res) => {
-    if (!isDockerAvailable()) return res.json({ success: true, message: 'Docker not available from container.' });
+    if (!isDockerAvailable()) return res.status(501).json({ success: false, error: 'Service control needs Docker. On this host use scripts/stack.sh.' });
     const { name } = req.params;
     if (!isValidServiceName(name)) return res.status(400).json({ error: 'Invalid service name' });
     execFile('docker', ['compose', 'start', name], { timeout: 30000, cwd: COMPOSE_DIR }, (err, stdout, stderr) => {
@@ -392,7 +407,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   app.post('/admin/api/restart-all', requireAuth, (req, res) => {
-    if (!isDockerAvailable()) return res.json({ success: true, message: 'Docker not available from container.' });
+    if (!isDockerAvailable()) return res.status(501).json({ success: false, error: 'Service control needs Docker. On this host use scripts/stack.sh.' });
     exec('docker compose restart 2>/dev/null || docker-compose restart 2>/dev/null', { timeout: 60000, cwd: COMPOSE_DIR }, (err) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json({ success: true, message: 'All services restarting...' });
@@ -400,7 +415,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   app.post('/admin/api/stop-all', requireAuth, (req, res) => {
-    if (!isDockerAvailable()) return res.json({ success: true, message: 'Docker not available from container.' });
+    if (!isDockerAvailable()) return res.status(501).json({ success: false, error: 'Service control needs Docker. On this host use scripts/stack.sh.' });
     exec('docker compose stop 2>/dev/null || docker-compose stop 2>/dev/null', { timeout: 60000, cwd: COMPOSE_DIR }, (err) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json({ success: true, message: 'All services stopped' });
@@ -436,7 +451,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
         const email = g.dc_email || g.email || '';
         const registered = g.registered_at || g.created_at || '';
         return {
-          ...g,
+          ...publicPlayer(g),
           email,
           nickname,
           registered,
@@ -456,25 +471,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.get('/admin/api/players/:uid', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      let found = null;
-      if (guests.search) {
-        const matches = await guests.search({ limit: 1, filter: String(uid) });
-        found = matches.find(m => String(m.uid) === String(uid)) || null;
-      }
-      if (!found) {
-        const maxUid = guests.currentMaxUid ? await guests.currentMaxUid() : 0;
-        for (let i = 10000001; i <= Math.min(10000001 + 500, maxUid); i++) {
-          const openId = `user-${i}`;
-          try {
-            const g = await guests.findByOpenId(openId);
-            if (g && String(g.uid) === String(uid)) {
-              found = g;
-              break;
-            }
-          } catch (e) {}
-        }
-      }
-
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
 
       const acc = accounts.findByOpenId ? await accounts.findByOpenId(found.open_id) : null;
@@ -487,7 +484,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
       const nickname = (acc && acc.nickname) || (gameAcc && gameAcc.nickname) || found.dc_handle || '';
       res.json({
         player: {
-          ...found,
+          ...publicPlayer(found),
           email: found.dc_email || found.email || '',
           nickname,
           registered: found.registered_at || found.created_at || '',
@@ -504,12 +501,12 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.post('/admin/api/players/:uid/ban', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      const found = await findByUid(guests, uid);
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
       const reason = (req.body && req.body.reason) || 'Banned by admin';
       const acc = accounts.setBan ? await accounts.setBan(found.open_id, { banned: true, ban_reason: reason, authorized: false }) : null;
       if (guests.clearTokens) await guests.clearTokens(found.open_id);
-      res.json({ success: true, player: { ...found, ...acc } });
+      res.json({ success: true, player: { ...publicPlayer(found), ...acc } });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
@@ -518,10 +515,10 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.post('/admin/api/players/:uid/unban', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      const found = await findByUid(guests, uid);
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
       const acc = accounts.setBan ? await accounts.setBan(found.open_id, { banned: false, ban_reason: null, authorized: true }) : null;
-      res.json({ success: true, player: { ...found, ...acc } });
+      res.json({ success: true, player: { ...publicPlayer(found), ...acc } });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
@@ -530,7 +527,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.post('/admin/api/players/:uid/kick', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      const found = await findByUid(guests, uid);
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
       if (guests.clearTokens) await guests.clearTokens(found.open_id);
       res.json({ success: true, message: 'Player kicked (session cleared)' });
@@ -543,64 +540,22 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.post('/admin/api/players/:uid/currency', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      const found = await findByUid(guests, uid);
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
 
       const { currency = 'diamonds', amount = 0, action = 'add', reason = 'Admin Adjustment' } = req.body || {};
       const numAmount = parseInt(amount, 10);
-      if (isNaN(numAmount) || numAmount <= 0) {
+      if (!Number.isSafeInteger(numAmount) || numAmount > 2147483647 || numAmount < (action === 'set' ? 0 : 1)) {
         return res.status(400).json({ error: 'Invalid amount' });
       }
 
-      if (guests.pool) {
-        const cType = currency.toLowerCase().includes('coin') || currency.toLowerCase().includes('gold') ? 'coins' : 'gems';
-        if (action === 'add') {
-          await guests.pool.query(
-            `UPDATE public.accounts
-             SET state = jsonb_set(
-               jsonb_set(
-                 COALESCE(state, '{}'::jsonb),
-                 '{${cType}}',
-                 to_jsonb(COALESCE((state->>'${cType}')::int, 0) + $1)
-               ),
-               '{wallet,${cType}}',
-               to_jsonb(COALESCE((state->'wallet'->>'${cType}')::int, 0) + $1)
-             )
-             WHERE open_id = $2 OR account_id = $3`,
-            [numAmount, found.open_id, Number(uid)]
-          );
-        } else if (action === 'remove') {
-          await guests.pool.query(
-            `UPDATE public.accounts
-             SET state = jsonb_set(
-               jsonb_set(
-                 COALESCE(state, '{}'::jsonb),
-                 '{${cType}}',
-                 to_jsonb(GREATEST(0, COALESCE((state->>'${cType}')::int, 0) - $1))
-               ),
-               '{wallet,${cType}}',
-               to_jsonb(GREATEST(0, COALESCE((state->'wallet'->>'${cType}')::int, 0) - $1))
-             )
-             WHERE open_id = $2 OR account_id = $3`,
-            [numAmount, found.open_id, Number(uid)]
-          );
-        } else if (action === 'set') {
-          await guests.pool.query(
-            `UPDATE public.accounts
-             SET state = jsonb_set(
-               jsonb_set(
-                 COALESCE(state, '{}'::jsonb),
-                 '{${cType}}',
-                 to_jsonb($1)
-               ),
-               '{wallet,${cType}}',
-               to_jsonb($1)
-             )
-             WHERE open_id = $2 OR account_id = $3`,
-            [numAmount, found.open_id, Number(uid)]
-          );
-        }
+      if (!['add', 'remove', 'set'].includes(action)) return res.status(400).json({ error: 'Invalid action' });
+      const field = /coin|gold/i.test(String(currency)) ? 'coins' : 'gems';
+      const changed = await guests.changeBalance({ openId: found.open_id, uid, field, amount: numAmount, mode: action });
+      if (changed !== 1) {
+        return res.status(409).json({ error: 'This player has not entered the game yet, so there is no wallet to change.' });
       }
+      auditLog.append('admin_currency', req, { openId: found.open_id, uid, meta: { field, action, amount: numAmount, reason: String(reason).slice(0, 200) } });
 
       res.json({ success: true, message: `Successfully updated ${currency} for player ${uid} (${action} ${numAmount}).` });
     } catch (e) {
@@ -612,19 +567,16 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.post('/admin/api/players/:uid/role', requireAuth, async (req, res) => {
     try {
       const uid = req.params.uid;
-      const found = await findByUid(guests, uid);
+      const found = await guests.findByUid(uid);
       if (!found) return res.status(404).json({ error: 'Player not found' });
 
       const { role = 'vip' } = req.body || {};
       const roleMap = { user: 0, gm: 1, vip: 2, streamer: 4 };
-      const roleBit = roleMap[role.toLowerCase()] ?? 0;
+      const roleBit = roleMap[String(role).toLowerCase()];
+      if (roleBit === undefined) return res.status(400).json({ error: 'Unknown role' });
 
-      if (guests.pool) {
-        await guests.pool.query(
-          `UPDATE auth.guests SET game_role = $1 WHERE open_id = $2 OR uid = $3`,
-          [roleBit, found.open_id, Number(uid)]
-        );
-      }
+      await guests.setGameRole(found.open_id, roleBit);
+      auditLog.append('admin_role', req, { openId: found.open_id, uid, meta: { role } });
 
       res.json({ success: true, message: `Player role set to ${role.toUpperCase()}` });
     } catch (e) {
@@ -645,6 +597,26 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
 
       const orders = await shop.listOrders({ limit, offset, status, playerId });
       res.json({ success: true, orders });
+    } catch (e) {
+      res.status(500).json({ success: false, error: e.message });
+    }
+  });
+
+  app.post('/admin/api/shop/orders/:id/:decision(approve|cancel)', requireAuth, async (req, res) => {
+    try {
+      const { id, decision } = req.params;
+      if (decision === 'cancel') {
+        const order = await shop.cancelOrder(id);
+        if (!order) return res.status(409).json({ success: false, error: 'Only pending orders can be cancelled' });
+        auditLog.append('admin_order_cancel', req, { openId: order.open_id, uid: order.player_id, meta: { order: id } });
+        return res.json({ success: true, order });
+      }
+      const result = await shop.processOrderPayment({ orderId: id });
+      if (!result.success) return res.status(409).json({ success: false, error: result.message });
+      if (!result.alreadyCompleted) {
+        auditLog.append('admin_order_approve', req, { openId: result.order.open_id, uid: result.order.player_id, meta: { order: id, diamonds: result.diamondsGranted } });
+      }
+      res.json({ success: true, order: result.order });
     } catch (e) {
       res.status(500).json({ success: false, error: e.message });
     }
@@ -751,8 +723,9 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
         env += `\nMAINTENANCE_ENABLED=${enabled ? 'true' : 'false'}`;
       }
       if (announcement !== undefined) {
+        const text = String(announcement).replace(/[\r\n"\\$`]/g, ' ').slice(0, 300);
         env = env.replace(/MAINTENANCE_ANNOUNCEMENT=.*/g, '');
-        env += `\nMAINTENANCE_ANNOUNCEMENT="${announcement}"`;
+        env += `\nMAINTENANCE_ANNOUNCEMENT="${text}"`;
       }
 
       fs.writeFileSync(envPath, env.trim() + '\n');
@@ -763,11 +736,17 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   });
 
   // ── Audit ─────────────────────────────────────────────────────────
-  app.get('/admin/api/audit', requireAuth, (req, res) => {
-    const lines = parseInt(req.query.lines) || 50;
-    const logs = getDockerLogs('auth-login', lines);
-    const authLogs = logs.split('\n').filter(l => l.includes('admin') || l.includes('login') || l.includes('register'));
-    res.json({ entries: authLogs.slice(-lines) });
+  app.get('/admin/api/audit', requireAuth, async (req, res) => {
+    try {
+      const limit = Math.min(Math.max(parseInt(req.query.lines, 10) || 50, 1), 500);
+      const events = await auditLog.query({ limit });
+      res.json({
+        events,
+        entries: events.map((e) => `${new Date(e.created_at).toISOString()} ${e.event} uid=${e.uid || '-'} ip=${e.ip || '-'}`),
+      });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
   });
 
   // ── Reward Codes Management ───────────────────────────────────────
@@ -870,12 +849,8 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
     try {
       const code = req.params.code.trim().toUpperCase();
       const { isActive } = req.body || {};
-      if (guests.pool) {
-        await guests.pool.query(
-          `UPDATE auth.redeem_codes SET is_active = $1 WHERE code = $2`,
-          [isActive !== false, code]
-        );
-      }
+      if (typeof isActive !== 'boolean') return res.status(400).json({ success: false, error: 'isActive must be true or false' });
+      if (!(await redeem.setActive(code, isActive))) return res.status(404).json({ success: false, error: 'Code not found' });
       res.json({ success: true, code, isActive });
     } catch (e) {
       res.status(500).json({ success: false, error: e.message });
@@ -886,12 +861,7 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   app.delete('/admin/api/rewards/:code', requireAuth, async (req, res) => {
     try {
       const code = req.params.code.trim().toUpperCase();
-      if (guests.pool) {
-        await guests.pool.query(
-          `DELETE FROM auth.redeem_codes WHERE code = $1`,
-          [code]
-        );
-      }
+      if (!(await redeem.deleteCode(code))) return res.status(404).json({ success: false, error: 'Code not found' });
       res.json({ success: true, message: `Reward code ${code} deleted.` });
     } catch (e) {
       res.status(500).json({ success: false, error: e.message });
@@ -901,16 +871,9 @@ module.exports = function registerAdminRoutes(app, { guests, accounts, keys, red
   // Get all reward redemption history
   app.get('/admin/api/rewards/redemptions', requireAuth, async (req, res) => {
     try {
-      if (!guests.pool) return res.json({ success: true, redemptions: [] });
-      const limit = Math.min(parseInt(req.query.limit) || 50, 200);
-      const offset = parseInt(req.query.offset) || 0;
-      const { rows } = await guests.pool.query(
-        `SELECT id, code, open_id, uid, reward_type, reward_amount, ip, redeemed_at 
-         FROM auth.redeem_history 
-         ORDER BY redeemed_at DESC 
-         LIMIT $1 OFFSET $2`,
-        [limit, offset]
-      );
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+      const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+      const rows = await redeem.listRedemptions({ limit, offset });
       res.json({ success: true, redemptions: rows });
     } catch (e) {
       res.status(500).json({ success: false, error: e.message });

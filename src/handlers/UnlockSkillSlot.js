@@ -46,7 +46,14 @@ async function handler(reqObj, ctx) {
   let coinsDelta = 0;
   let gemsDelta = 0;
 
-  if (account.wallet) {
+  const alreadyOpen = !!prof && Array.isArray(prof.equiped_skills) && prof.equiped_skills.some((s) => s && Number(s.slot_id) === slotId);
+  if (!alreadyOpen) {
+    if (!account.wallet) account.wallet = { coins: Number(account.coins) || 0, gems: Number(account.gems) || 0 };
+    const cost = currencyType === 2 ? costConfig.gems : costConfig.coins;
+    if ((Number(currencyType === 2 ? account.wallet.gems : account.wallet.coins) || 0) < cost) {
+      ctx.logger.warn(`[UnlockSkillSlot] uid=${account.uid} cannot pay ${cost}`);
+      return { change_data: { coins_delta: 0, gems_delta: 0 }, profiles };
+    }
     if (currencyType === 2) {
       // Pay with gems/diamonds
       const cost = costConfig.gems;

@@ -9,6 +9,7 @@ async function handler(req, ctx) {
   const inviterId = Number(req && req.inviter_id || 0);
   if (!clanId || !inviterId) return {};
   const repo = getRepo();
+  if (!(account.clan_invites || []).some((x) => Number(x.clan_id) === clanId && Number(x.inviter_id) === inviterId)) { ctx.ret = 2; return {}; }
   try {
     const clan = await repo.getClanById(clanId);
     if (!clan || Number(clan.owner_id) !== inviterId || Number(account.clan_id || 0)) { ctx.ret = 2; return {}; }

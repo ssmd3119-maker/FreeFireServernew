@@ -13,7 +13,10 @@
 
 'use strict';
 
+const { playerInfo: brPlayerInfo } = require('./_brRanking');
+
 const config = require('../../config/default');
+const { getTunnels } = require('../../config/tunnels');
 const { getLocalIp } = require('../utils/address');
 const gate = require('./_authGate');
 const { requireAccount, nowSecs, serverUrl, DEFAULT_REGION } = require('./_shared');
@@ -68,6 +71,7 @@ async function handleGetLoginData(reqObj, ctx) {
   // Realtime endpoints the client connects to after login (LoginRes carries them).
   const p = (config.protocol) || {};
   const d = (config.domains) || {};
+  const t = getTunnels();
   // Fallback host when no public host is configured: the detected LAN IP, else the
   // request host, else localhost (local dev).
   const requestHost = ((ctx.req.headers.host || '').split(':')[0]) || '';
@@ -79,8 +83,8 @@ async function handleGetLoginData(reqObj, ctx) {
   // internal IP (e.g. 10.0.0.x behind the edge):
   //   TCP_PUBLIC_HOST   -> notification channel (the TCP gateway)
   //   MATCH_PUBLIC_HOST -> realtime UDP match server (+ its ping probe)
-  const tcpHost = d.tcp || fallbackHost;
-  const matchHost = d.match || fallbackHost;
+  const tcpHost = process.env.TCP_PUBLIC_HOST || t.tcp || t.public_ip || d.tcp || fallbackHost;
+  const matchHost = process.env.MATCH_PUBLIC_HOST || t.match || t.public_ip || d.match || fallbackHost;
   const gameServerIp = `${matchHost}:${p.gameServerPort || '10100'}`;
   // Text chat is a raw TCP service. Never fall back to the HTTP request host when
   // CHAT_PUBLIC_HOST is unset: that commonly points at main/login and makes the
@@ -91,7 +95,7 @@ async function handleGetLoginData(reqObj, ctx) {
   // host is a safe last-resort public hostname; only use localIp when there was
   // no Host header at all.
   const chatFallbackHost = requestHost || localIp || '127.0.0.1';
-  const chatHost = process.env.CHAT_PUBLIC_HOST || d.chat || process.env.TCP_PUBLIC_HOST || d.tcp || p.realtimeHost || chatFallbackHost;
+  const chatHost = process.env.CHAT_PUBLIC_HOST || t.chat || t.public_ip || d.chat || process.env.TCP_PUBLIC_HOST || t.tcp || d.tcp || p.realtimeHost || chatFallbackHost;
   const chatPort = p.chatPort || process.env.CHAT_PORT || '10200';
   const chatAddr = `${chatHost}:${chatPort}`;
   // TCP gateway the client opens for server push — single-sourced from ports.tcp.
@@ -145,22 +149,8 @@ async function handleGetLoginData(reqObj, ctx) {
       owned_fp_challenge: !!account.elite_pass,
       badge_cnt: badgeState.currentCount
     },
-    rank_info: {
-      account_id: account.uid,
-      // Generic rank_info is the Battle Royale ranking. BO/CS uses its own
-      // CSPlayerCSRankingInfo path and must not overwrite this season id.
-      season_id: Number(account.br_ranking_season_id || 1),
-      rank: account.rank || 1,
-      max_rank: account.rank || 1,
-      ranking_points: account.ranking_points || 0,
-      show_rank: true,
-      // last_season_info intentionally OMITTED — see GetPlayerRankingInfo: a
-      // prior season triggers the past-season popup whose particle animation
-      // crashes the 1.70 client. Fresh accounts have no completed prior season.
-      match_token_num: 0,
-      ranking_bot_points: 0,
-      peak_rank_pos: 0
-    },
+    // Battle Royale rank. CS ranked has its own request (GetPlayerCSRankingInfo).
+    rank_info: brPlayerInfo(account),
     return_at: 0,
     network_log_url: serverUrl(ctx) + '/',
     ping_addr_desc_list: [
@@ -180,7 +170,7 @@ async function handleGetLoginData(reqObj, ctx) {
     ab_test_choices: { choices: [] },
     mem_value: '',
     register_variant: 0,
-    weapon_rack: { weapon_ids: (account.weapon_rack && account.weapon_rack.weapon_ids) || [] },
+    weapon_rack: { weapon_ids: Array.isArray(account.weapon_rack) ? account.weapon_rack : (account.weapon_rack && account.weapon_rack.weapon_ids) || [] },
     vehicle_display: Number(account.vehicle_display || 0),
     gloo_display: Number(account.selected_items && account.selected_items.gloo_display || 0),
     clan_channel_secret: (account.clan && account.clan.channel_secret) || '',

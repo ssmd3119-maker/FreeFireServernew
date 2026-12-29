@@ -44,7 +44,7 @@ func (s *session) handleWeaponAction(p *packet.Packet) {
 		if antiCheat != nil && s.player.AccountID != 0 {
 			isKnocked := s.match != nil && s.match.lifeOf(s.entityID) == lifeKnocked
 			isDead := s.match != nil && s.match.lifeOf(s.entityID) == lifeDead
-			antiCheat.ProcessWeaponFire(s.player.AccountID, s.heldWeaponData(), isKnocked, isDead)
+			antiCheat.ProcessWeaponFire(s.player.AccountID, s.weaponForChecks(), isKnocked, isDead)
 		}
 	}
 	for i := 0; i < reps; i++ {

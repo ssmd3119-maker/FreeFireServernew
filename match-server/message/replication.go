@@ -305,14 +305,14 @@ func PRIHPBlock(st PRIState) []byte {
 		{RepU8, 10, 1},                    // LIFE_COUNT
 		{RepU8, 11, 0},                    // STATUS
 		{RepU32, 12, uint64(st.Sighting)}, // SIGHTING_ID
-		{RepU8, 13, uint64(st.Kills)},     // CAMOUFLAGE_HP
+		{RepU8, 13, 0},                    // CAMOUFLAGE_HP
 		{RepU8, 14, uint64(st.ObCount)},   // OB_COUNT — spectator count above this player
 		{RepU16, 15, 0},                   // BUFF
 		{RepU64, 16, 0},                   // CAMOUFLAGE_HP
 		{RepU8, 17, 0},                    // LIKE_COUNT
 		{RepU64, 18, 0},
 		{RepBool, 19, 0},
-		{RepU32, 20, uint64(st.Kills)}, // PVE_KILL_COUNT
+		{RepU32, 20, 0},                // PVE_KILL_COUNT
 		{RepU16, 23, 0},                // CUR_HYPE
 		{RepU8, 25, 0},                 // HYPE_LEVEL
 		{RepU8, 24, 0},                 // MAX_HYPE_LEVEL
@@ -321,7 +321,7 @@ func PRIHPBlock(st PRIState) []byte {
 		{RepU64, 27, 0},
 		{RepU16, 28, uint64(st.Score)},       // SCORE (CS round wins, packed own|oppo<<8)
 		{RepU8, 29, uint64(st.Deaths)},       // DEAD_COUNT
-		{RepU8, 30, uint64(st.Kills)},        // ASSIST_COUNT
+		{RepU8, 30, 0},                      // ASSIST_COUNT
 		{RepU32, 31, uint64(st.Damage)},      // TOTAL_DAMAGE
 		{RepU16, 32, uint64(st.Coins)},       // CUR_COIN (buy-phase money shown in the shop)
 		{RepU16, 33, uint64(st.EarnedCoin)},  // EARNED_COIN

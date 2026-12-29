@@ -24,6 +24,8 @@ const config = require('../../config/default');
 const logger = require('../logger');
 const { lookup } = require('../protocol/protos');
 const { getBus } = require('../bus/instance');
+const { state: brState } = require('../handlers/_brRanking');
+const { normalize: csState } = require('../handlers/_boRanking');
 const { EProtocol, ECustomRoom, ECustomRoomErr } = require('./protocol');
 
 const ROOMS_KEY = 'rooms';
@@ -71,6 +73,8 @@ async function withRoomLock(bus, roomId, fn) {
 
 function memberFromAccount(account, groupId, seat, role = ROLE_MEMBER) {
   const sel = account.selected_items || {};
+  const br = brState(account);
+  const cs = csState({ ...account });
   return {
     account_id: Number(account.uid || account.account_id || 0),
     nickname: account.nickname || 'Player',
@@ -80,8 +84,10 @@ function memberFromAccount(account, groupId, seat, role = ROLE_MEMBER) {
     group_id: groupId,
     seat,               // 0-based seat index within the team (SWITCHSEAT targets this)
     ready: false,
-    rank: account.rank || 21,
-    cs_rank: account.cs_rank || 21
+    rank: br.rank,
+    ranking_points: br.ranking_points,
+    cs_rank: cs.rank,
+    cs_ranking_points: cs.ranking_points
   };
 }
 
@@ -98,8 +104,8 @@ function playerInfo(m, mapId, isOwner) {
     // Members: preserve their stored ready state
     ready: isCap ? false : !!m.ready,
     role: isCap ? ROLE_CAPTAIN : ROLE_MEMBER,
-    rank: m.rank || 21, ranking_points: m.ranking_points || 3200,
-    cs_rank: m.cs_rank || 21, cs_ranking_points: m.cs_ranking_points || 25,
+    rank: m.rank || 1, ranking_points: m.ranking_points || 1000,
+    cs_rank: m.cs_rank || 1, cs_ranking_points: m.cs_ranking_points || 0,
     // A FILLED seat's name is drawn GRAY (NAME_WARNING — reads as "offline") unless its
     // available_maps CONTAINS RoomInfo.map_id (UIRoomPlayerItemController::SetUIData @0x2bc0ce0).
     // Advertise the room's map so connected members render white/normal.
@@ -264,7 +270,7 @@ async function join(account, req) {
     const room = await loadRoom(bus, roomId);
     if (!room) throw new RoomError(ECustomRoomErr.NOROOM);
     if (room.state !== ROOM_STATE.WAITING) throw new RoomError(ECustomRoomErr.ROOMINGAME);
-    if (req.code && room.code && String(req.code) !== room.code) throw new RoomError(ECustomRoomErr.INVALIDCODE);
+    if (room.code && String(req.code || '') !== room.code) throw new RoomError(ECustomRoomErr.INVALIDCODE);
     if (room.members.some((m) => m.account_id === accountId)) throw new RoomError(ECustomRoomErr.ALREADYINROOM);
     if (room.members.length >= room.max_member_num) throw new RoomError(ECustomRoomErr.REACHMAXMEMBERS);
 
@@ -502,7 +508,7 @@ function broadcast(room, exceptId, cmd, typeName, obj) {
 function joinNtf(room, joiner) { return { join_player_list: [playerInfo(joiner, room.map_id)], room_info: toRoomInfo(room) }; }
 function leaveNtf(room, leaver) { return { leaver_info: leaver ? playerInfo(leaver) : {}, room_info: toRoomInfo(room) }; }
 function kickNtf(room, target) { return { kick_player_info: playerInfo(target), room_info: toRoomInfo(room) }; }
-function setReadyNtf(room) { return { room_id: room.id, players: room.members.map(playerInfo) }; }
+function setReadyNtf(room) { return { room_id: room.id, players: room.members.map((m) => playerInfo(m)) }; }
 function dismissNtf(room, leaverId, reason) { return { leaver_id: Number(leaverId), room_id: room.id, reason }; }
 
 // runOp wraps a room op: on a RoomError it puts the ErrCode in MessageNotify.ret and returns

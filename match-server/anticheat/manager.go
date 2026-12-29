@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"time"
 )
@@ -271,7 +272,7 @@ func (m *Manager) ProcessDamageEvent(attackerID, victimID uint64, attackerPos, v
 	// 3. Aim Consistency & Headshot Ratio Check
 	if m.cfg.AimEnabled {
 		isHead := (bodyPart == 1)
-		dist := attackerPos.Distance(victimPos)
+		dist := math.Sqrt(attackerPos.Distance(victimPos))
 		if sig := m.aimDet.RecordHit(s.Aim, uint32(victimID), isHead, dist); sig != nil {
 			m.handleSignal(s, *sig, attackerPos, &victimPos, weaponID)
 		}
